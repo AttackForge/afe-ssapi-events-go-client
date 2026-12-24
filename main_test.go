@@ -375,6 +375,52 @@ func TestForgetsHandledEventsThatAReplayDoesNotInclude(t *testing.T) {
 	}
 }
 
+// Writing the whole file for every event takes too long when there are many within ten minutes
+func TestAddsToTheStoredFileUntilThePositionMovesAMinute(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, "2026-01-02T03:00:00.000Z")
+	c.sendHeartbeat(conn)
+
+	// Lost when the client writes the whole file
+	marker := "marker\n"
+	c.store(c.stored() + marker)
+	c.sendEvent(conn, created, "2026-01-02T03:00:59.000Z")
+	c.sendHeartbeat(conn)
+	stored := c.stored()
+
+	for _, text := range []string{marker, "2026-01-02T02:50:00.000Z " + created + "\n", "2026-01-02T03:00:59.000Z "} {
+		if !strings.Contains(stored, text) {
+			t.Errorf("%q is not stored: %q", text, stored)
+		}
+	}
+
+	c.sendEvent(conn, created, "2026-01-02T03:01:00.000Z")
+	c.sendHeartbeat(conn)
+	stored = c.stored()
+
+	if !strings.Contains(stored, "2026-01-02T02:51:00.000Z "+created+"\n") || strings.Contains(stored, marker) {
+		t.Errorf("the whole file was not written: %q", stored)
+	}
+}
+
+// Nothing can be added to a file without a line for each position
+func TestKeepsAPositionStoredWithoutAnEventType(t *testing.T) {
+	c := newClient(t)
+	position := "2026-01-02T03:04:05.678Z"
+	c.store(position)
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, "2026-01-02T03:05:00.000Z")
+	c.sendHeartbeat(conn)
+	c.stop()
+	c.start()
+
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, position, position)
+}
+
 // The clock of the client can be ahead of the server when it first subscribes
 func TestReplaysAnEventThatIsNotLaterThanThePosition(t *testing.T) {
 	c := newClient(t)

@@ -100,8 +100,8 @@ Your client is now working and you will see new events output to the terminal as
 pushed from AttackForge.
 
 The client stores its position for each event type in a file named .replay_timestamp, in the directory
-you run it from, and continues from there when it is restarted. The position is ten minutes before the
-latest event, because events do not always arrive in the order of their timestamps. The client skips the
+you run it from, and continues from there when it is restarted. The position is about ten minutes before
+the latest event, because events do not always arrive in the order of their timestamps. The client skips the
 events it remembers handling, but your code can still receive one twice, for example when the client stops
 while handling it, when your access to some of its fields changes, or when another event arrives more than
 ten minutes late. After a restart or a reconnect, the
