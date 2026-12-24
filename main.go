@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -16,13 +17,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
-
-const (
-	RECONNECT = iota
-	EXIT      = iota
-)
-
-var action chan int
 
 type JsonRpcRequest struct {
 	JsonRPC string      `json:"jsonrpc"`
@@ -32,60 +26,88 @@ type JsonRpcRequest struct {
 }
 
 type JsonRpcResponse struct {
-	JsonRPC string `json:"jsonrpc"`
-	Result  string `json:"result"`
-	ID      string `json:"id"`
+	JsonRPC string      `json:"jsonrpc"`
+	Result  string      `json:"result"`
+	ID      interface{} `json:"id"`
 }
 
-type PendingRequest struct {
-	request JsonRpcRequest
-	success func(result interface{}, id string)
-	failure func(error interface{}, id string)
-	timeout *time.Timer
-}
+// how long connecting can take, the handshake included, before the client tries again
+var connectTimeout = 30 * time.Second
 
 // how long to wait for a heartbeat from the server before reconnecting
 var heartbeatTimeout = 31 * time.Second
-var heartbeatTimer *time.Timer
-var pendingRequests map[string]PendingRequest
 
-// how long to wait for the response to a subscription request, not counting the time that events take
-var responseTimeout = 5 * time.Second
+// how long a subscribe request can go without an answer before the client reconnects
+var subscribeTimeout = 30 * time.Second
 
-// subscribing again restores event types that the server stopped sending while access to them was lost
-var resubscribeInterval = time.Hour
-var subscribedAt time.Time
+// reconnecting restores event types that the server stopped sending while access to them was lost
+// subscribing again on the same connection would not end a replay under way, whose events would then arrive twice
+var reconnectInterval = time.Hour
 
-// where the replay of each event type starts on the next subscribe
-// one position for all types would lose events of a type that the server stops sending for a time
-var replayPositions map[string]time.Time
+// how long to wait after a 401, which the server also answers when it could not read the API key
+var unauthorizedDelay = 5 * time.Minute
+
+// the wait after a failure, which doubles with each further one
+const reconnectDelay = time.Second
+const maxReconnectDelay = time.Minute
 
 // how long before the latest event of a type its replay starts, because an event with an earlier
 // timestamp can be published after it
 const replayOverlap = 10 * time.Minute
 
-// the least that a later event moves a position by, because the whole of .replay_timestamp is then written
-const replayStep = time.Minute
-
-type HandledEvent struct {
-	eventType string
-	timestamp time.Time
-}
-
-// the events handled that are later than the replay position of their type, by hash
-// a replay includes them again, and the client then skips them
-var handledEvents = make(map[string]HandledEvent)
-
-// whether .replay_timestamp holds a line with the replay position of every event type, so that lines with
-// handled events can be added to it
-var replayStored bool
-
-// whether .replay_timestamp exists but could not be read when the client started
-var replayUnread bool
+// the most events to remember of each type, apart from those that a replay would include
+const maxHandledEvents = 1000
 
 const timestampFormat = "2006-01-02T15:04:05.000Z"
 
-func notification(method string, params map[string]interface{}) {
+type Event struct {
+	method string
+	params map[string]interface{}
+	hash   string
+	// zero when the event has no valid timestamp
+	timestamp time.Time
+}
+
+type HandledEvent struct {
+	hash      string
+	timestamp time.Time
+}
+
+type Replay struct {
+	// where the replay starts on the next subscribe
+	from time.Time
+	// the last events handled, oldest first, because a replay includes events already handled
+	handled []HandledEvent
+}
+
+type Failure struct {
+	hash      string
+	eventType string
+	timestamp time.Time
+	count     int
+}
+
+// An event is handled on a goroutine of its own, and only one at a time. That goroutine owns the variables
+// below while it runs. Otherwise they belong to the goroutine of main().
+
+// the replay of each event type
+// one position for all types would lose events of a type that the server stops sending for a time
+var replays map[string]*Replay
+
+// whether .replay_timestamp holds the replay of every event type
+var replaysStored bool
+
+// failures of each event since it last succeeded, with the last to fail at the end
+// counted for each, because events of two types that both fail take turns
+var failures []Failure
+
+// connections in a row that failed, or ended before every subscribe request had an answer
+var failedConnections int
+
+// the tests replace this
+var handler = notification
+
+func notification(method string, params map[string]interface{}) error {
 	fmt.Println("method:", method)
 	fmt.Println("params:")
 	b, _ := json.MarshalIndent(params, "", "  ")
@@ -94,265 +116,631 @@ func notification(method string, params map[string]interface{}) {
 	/* ENTER YOUR INTEGRATION CODE HERE */
 	/* method contains the event type e.g. vulnerability-created */
 	/* params contains the event body e.g. JSON object with timestamp & vulnerability details */
-	/* set a timeout on network calls: no more events arrive, and the client cannot reconnect, until this returns */
-	/* handle errors here: an event that crashes the client is sent again each time the client starts */
+	/* set a timeout on network calls: no other event is handled, and the client cannot reconnect, until this returns */
+	/* return an error when the event could not be handled: the client then reconnects and receives it again */
+
+	return nil
 }
 
-func connect() {
-	if heartbeatTimer != nil {
-		heartbeatTimer.Stop()
-	}
+func main() {
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
 
-	pendingRequests = make(map[string]PendingRequest)
+	go func() {
+		<-interrupt
+		os.Exit(0)
+	}()
 
-	hostname, found := os.LookupEnv("HOSTNAME")
-
-	if !found {
-		fmt.Println("Environment variable HOSTNAME is undefined")
-		action <- EXIT
-		return
-	}
-
-	_, found = os.LookupEnv("EVENTS")
-
-	if !found {
-		fmt.Println("Environment variable EVENTS is undefined")
-		action <- EXIT
-		return
+	for _, name := range []string{"HOSTNAME", "EVENTS", "X_SSAPI_KEY"} {
+		if _, found := os.LookupEnv(name); !found {
+			fmt.Printf("Environment variable %s is undefined\n", name)
+			os.Exit(1)
+		}
 	}
 
 	if len(eventTypes()) == 0 {
 		fmt.Println("Environment variable EVENTS has no event types")
-		action <- EXIT
-		return
+		os.Exit(1)
 	}
 
-	apiKey, found := os.LookupEnv("X_SSAPI_KEY")
+	// the stored copy is read only here
+	loadReplays()
 
-	if !found {
-		fmt.Println("Environment variable X_SSAPI_KEY is undefined")
-		action <- EXIT
-		return
+	for {
+		retryAt := connect()
+		time.Sleep(time.Until(retryAt))
 	}
+}
 
+// Returns once the connection has ended and its events are handled, with the time to connect again
+func connect() time.Time {
 	port, found := os.LookupEnv("PORT")
 
 	if !found {
 		port = "443"
 	}
 
-	// the stored copy is read only when the client starts
-	if replayPositions == nil && !loadReplay() {
-		action <- EXIT
-		return
-	}
-
-	url := fmt.Sprintf("wss://%s:%s/api/ss/events", hostname, port)
+	url := fmt.Sprintf("wss://%s:%s/api/ss/events", os.Getenv("HOSTNAME"), port)
 
 	headers := make(http.Header)
-	headers.Add("X-SSAPI-KEY", apiKey)
+	headers.Add("X-SSAPI-KEY", os.Getenv("X_SSAPI_KEY"))
 
-	dialer := websocket.DefaultDialer
+	dialer := &websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: connectTimeout,
+	}
 
 	// uncomment the following, and the crypto/tls import, to trust all certificates
 	// this is not secure: anyone who can intercept the connection can read the API key
 	// dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 
-	c, _, err := dialer.Dial(url, headers)
+	ws, response, err := dialer.Dial(url, headers)
 
-	if err != nil {
-		fmt.Println(err)
-
-		if c != nil {
-			c.Close()
-		}
-
-		action <- RECONNECT
-		return
+	if err == nil {
+		return newConnection(ws).run()
 	}
 
-	heartbeat(c)
-	subscribe(c, true)
+	fmt.Println(err)
+	failedConnections++
+	delay := retryDelay(failedConnections)
 
-	go listen(c)
+	if response != nil {
+		fmt.Println("The server refused the connection with status", response.StatusCode)
+
+		if response.StatusCode == http.StatusForbidden {
+			fmt.Println("Trying again does not help until the cause is fixed - exiting")
+			os.Exit(1)
+		}
+
+		if response.StatusCode == http.StatusUnauthorized {
+			fmt.Println("Check X_SSAPI_KEY - trying again in", unauthorizedDelay)
+			delay = unauthorizedDelay
+		}
+	}
+
+	return time.Now().Add(delay)
 }
 
-func listen(c *websocket.Conn) {
-	for {
-		_, data, err := c.ReadMessage()
+// Doubles with each failure in a row
+func retryDelay(count int) time.Duration {
+	delay := reconnectDelay
 
-		if err != nil {
-			fmt.Println(err)
-			break
+	for i := 1; i < count && delay < maxReconnectDelay; i++ {
+		delay *= 2
+	}
+
+	if delay > maxReconnectDelay {
+		return maxReconnectDelay
+	}
+
+	return delay
+}
+
+type Subscription struct {
+	events  []string
+	from    string
+	attempt int
+	// drops the connection when there is no answer
+	timeout *time.Timer
+}
+
+// Only the goroutine of run() uses a connection, apart from closing it and reading from it
+type Connection struct {
+	ws *websocket.Conn
+	// subscribe requests without an answer, by their ID
+	pending map[string]*Subscription
+	// set once every subscribe request was answered, even when some were refused
+	answered bool
+	// refused subscriptions that are due to be sent again
+	retries chan *Subscription
+	closed  chan struct{}
+
+	heartbeat *time.Timer
+	reconnect *time.Timer
+}
+
+func newConnection(ws *websocket.Conn) *Connection {
+	return &Connection{
+		ws:      ws,
+		pending: make(map[string]*Subscription),
+		retries: make(chan *Subscription),
+		closed:  make(chan struct{}),
+		// closing the connection ends the read in listen(), and run() then ends too
+		heartbeat: time.AfterFunc(heartbeatTimeout, func() {
+			fmt.Println("No heartbeat received - closing the connection")
+			ws.Close()
+		}),
+		reconnect: time.AfterFunc(reconnectInterval, func() {
+			fmt.Println("Reconnecting to restore events that access was lost to")
+			ws.Close()
+		}),
+	}
+}
+
+func (c *Connection) run() time.Time {
+	messages := make(chan map[string]interface{})
+	handled := make(chan time.Duration, 1)
+
+	var queue []Event
+	var closeError error
+	var retryAt time.Time
+	open, handling, failed := true, false, false
+
+	wait := func(delay time.Duration) {
+		if at := time.Now().Add(delay); at.After(retryAt) {
+			retryAt = at
+		}
+	}
+
+	go func() {
+		closeError = listen(c.ws, messages)
+		close(messages)
+	}()
+
+	c.subscribe()
+
+	// the events already received decide where the next replay starts, so they are handled before this returns
+	for open || handling || len(queue) > 0 {
+		// no event is handled before every subscribe request is answered, or the connection has ended
+		if len(queue) > 0 && !handling && (c.answered || !open) {
+			event := queue[0]
+			queue = queue[1:]
+
+			if failed {
+				// it waits for the replay, so that it is handled after the event that failed
+				moveBefore(event)
+				continue
+			}
+
+			handling = true
+
+			go func() {
+				handled <- handleEvent(event)
+			}()
 		}
 
-		var payload map[string]interface{}
-
-		err = json.Unmarshal(data, &payload)
-
-		if err != nil {
-			fmt.Println(err)
-			continue
-		}
-
-		if payload["jsonrpc"] == "2.0" {
-			method, method_ok := payload["method"]
-			id, id_ok := payload["id"]
-			result, result_ok := payload["result"]
-			error, error_ok := payload["error"]
-
-			if method_ok && !id_ok {
-				waiting := stopResponseTimeouts()
-				handleEvent(method.(string), payload["params"].(map[string]interface{}), len(waiting) > 0)
-
-				for _, timer := range waiting {
-					timer.Reset(responseTimeout)
-				}
-			} else if method_ok && id_ok {
-				if method == "heartbeat" {
-					c.WriteJSON(JsonRpcResponse{
-						JsonRPC: "2.0",
-						Result:  time.Now().Format(time.RFC3339),
-						ID:      id.(string),
-					})
-
-					heartbeat(c)
-
-					// done here, and not by a timer, because only this goroutine can write to the connection
-					if time.Since(subscribedAt) >= resubscribeInterval {
-						subscribe(c, false)
-					}
-				}
-			} else if result_ok && id_ok {
-				pendingRequest, ok := pendingRequests[id.(string)]
-
-				if ok {
-					pendingRequest.timeout.Stop()
-					pendingRequest.success(result, id.(string))
+		select {
+		case message, ok := <-messages:
+			if ok {
+				if event, isEvent := c.receive(message); isEvent {
+					queue = append(queue, event)
 				}
 
-			} else if error_ok && id_ok {
-				pendingRequest, ok := pendingRequests[id.(string)]
+				continue
+			}
 
-				if ok {
-					pendingRequest.timeout.Stop()
-					pendingRequest.failure(error, id.(string))
-				}
+			messages = nil
+			open = false
+			c.close()
+			fmt.Println(closeError)
+
+			if handling {
+				fmt.Println("Waiting for notification() to finish before reconnecting")
+			}
+
+			if c.answered {
+				wait(reconnectDelay)
+			} else {
+				failedConnections++
+				wait(retryDelay(failedConnections))
+			}
+
+		case subscription := <-c.retries:
+			c.send(subscription)
+
+		case delay := <-handled:
+			handling = false
+
+			if delay > 0 {
+				failed = true
+				wait(delay)
+				c.ws.Close()
 			}
 		}
 	}
 
-	c.Close()
-
-	// no response can arrive on this connection any more, and the client subscribes again on the next one
-	for _, pendingRequest := range pendingRequests {
-		pendingRequest.timeout.Stop()
+	if websocket.IsCloseError(closeError, websocket.ClosePolicyViolation) {
+		fmt.Println("The server closed the connection:", closeError)
+		fmt.Println("Trying again does not help until the cause is fixed - exiting")
+		os.Exit(1)
 	}
 
-	action <- RECONNECT
+	return retryAt
 }
 
-// The response to a request can be waiting behind the events replayed for an earlier one, so handling an event
-// must not use up the time allowed for it. Returns the timers of the responses that the client still waits for.
-func stopResponseTimeouts() []*time.Timer {
-	var waiting []*time.Timer
+func (c *Connection) close() {
+	c.ws.Close()
+	close(c.closed)
+	c.heartbeat.Stop()
+	c.reconnect.Stop()
 
-	for _, pendingRequest := range pendingRequests {
-		// false when it already timed out
-		if pendingRequest.timeout.Stop() {
-			waiting = append(waiting, pendingRequest.timeout)
+	// no answer can arrive on this connection any more
+	for _, subscription := range c.pending {
+		subscription.timeout.Stop()
+	}
+}
+
+func listen(ws *websocket.Conn, messages chan<- map[string]interface{}) error {
+	for {
+		_, data, err := ws.ReadMessage()
+
+		if err != nil {
+			return err
+		}
+
+		var message map[string]interface{}
+
+		if err := json.Unmarshal(data, &message); err != nil {
+			fmt.Println(err)
+			continue
+		}
+
+		messages <- message
+	}
+}
+
+// Returns the event when the message is one, and otherwise acts on the message
+func (c *Connection) receive(message map[string]interface{}) (Event, bool) {
+	if message["jsonrpc"] != "2.0" {
+		return Event{}, false
+	}
+
+	method, isMethod := message["method"].(string)
+	id, hasID := message["id"]
+
+	if isMethod && !hasID {
+		params, _ := message["params"].(map[string]interface{})
+		return newEvent(method, params), true
+	}
+
+	if isMethod {
+		if method == "heartbeat" {
+			c.ws.WriteJSON(JsonRpcResponse{
+				JsonRPC: "2.0",
+				Result:  time.Now().Format(time.RFC3339),
+				ID:      id,
+			})
+
+			c.heartbeat.Reset(heartbeatTimeout)
+		}
+
+		return Event{}, false
+	}
+
+	requestID, _ := id.(string)
+	subscription, isPending := c.pending[requestID]
+
+	if !isPending {
+		return Event{}, false
+	}
+
+	if result, ok := message["result"]; ok {
+		fmt.Println("Subscribed to the following events:", result)
+	} else if failure, ok := message["error"]; ok {
+		fmt.Printf("Subscription request %s failed: %v\n", requestID, failure)
+		c.retry(subscription, failure)
+	} else {
+		return Event{}, false
+	}
+
+	subscription.timeout.Stop()
+	delete(c.pending, requestID)
+
+	// a refusal counts as an answer, so that events of the other types do not wait for it
+	if len(c.pending) == 0 && !c.answered {
+		c.answered = true
+		failedConnections = 0
+		storeFirstReplays()
+	}
+
+	return Event{}, false
+}
+
+func (c *Connection) retry(subscription *Subscription, failure interface{}) {
+	details, _ := failure.(map[string]interface{})
+
+	switch details["code"] {
+	// an internal error, a server error, and no access to any event, which can all pass
+	case -32603.0, -32000.0, -32001.0:
+	default:
+		fmt.Println("The request is wrong - exiting")
+		os.Exit(1)
+	}
+
+	delay := retryDelay(subscription.attempt)
+	fmt.Println("Trying again in", delay)
+
+	time.AfterFunc(delay, func() {
+		select {
+		case c.retries <- &Subscription{events: subscription.events, from: subscription.from, attempt: subscription.attempt + 1}:
+		case <-c.closed:
+		}
+	})
+}
+
+// Sends one request for each replay position, with every event type that has it
+func (c *Connection) subscribe() {
+	// an event that keeps failing can depend on one of another type, so its type gets a request of its own
+	// not after one failure, which can be temporary: events that depend on the failed one would then go first
+	var failing Failure
+
+	for _, failure := range failures {
+		if failure.count > 1 {
+			failing = failure
 		}
 	}
 
-	return waiting
+	var subscriptions []*Subscription
+	var last *Subscription
+	byPosition := make(map[string]*Subscription)
+
+	for _, eventType := range eventTypes() {
+		from := replays[eventType].from.Format(timestampFormat)
+
+		if eventType == failing.eventType {
+			last = &Subscription{events: []string{eventType}, from: from, attempt: 1}
+			continue
+		}
+
+		if byPosition[from] == nil {
+			byPosition[from] = &Subscription{from: from, attempt: 1}
+			subscriptions = append(subscriptions, byPosition[from])
+		}
+
+		byPosition[from].events = append(byPosition[from].events, eventType)
+	}
+
+	if last != nil {
+		// the server sends the replay of the first request by itself, and merges those of the others in the order
+		// of their timestamps, so each of the other requests goes first in turn, one after each failure
+		if len(subscriptions) > 0 {
+			first := (failing.count - 2) % len(subscriptions)
+			subscriptions = append(subscriptions[first:], subscriptions[:first]...)
+		}
+
+		subscriptions = append(subscriptions, last)
+	}
+
+	for _, subscription := range subscriptions {
+		c.send(subscription)
+	}
 }
 
-func handleEvent(method string, params map[string]interface{}, subscribing bool) {
+func (c *Connection) send(subscription *Subscription) {
+	request := JsonRpcRequest{
+		JsonRPC: "2.0",
+		Method:  "subscribe",
+		Params: struct {
+			Events []string `json:"events"`
+			From   string   `json:"from"`
+		}{
+			Events: subscription.events,
+			From:   subscription.from,
+		},
+		ID: uuid.NewString(),
+	}
+
+	// the server answers without waiting for a replay to end, so a long one does not use up this time
+	subscription.timeout = time.AfterFunc(subscribeTimeout, func() {
+		fmt.Printf("Subscription request %s timed out - reconnecting\n", request.ID)
+		c.ws.Close()
+	})
+	c.pending[request.ID] = subscription
+
+	// a failure to write also ends the read in listen()
+	c.ws.WriteJSON(request)
+}
+
+// Reads what the client needs of the event now, because the integration code can change params
+func newEvent(method string, params map[string]interface{}) Event {
 	value, _ := params["timestamp"].(string)
-	timestamp, ok := parseTimestamp(value)
+	timestamp, _ := parseTimestamp(value)
 
-	if !ok {
-		// it cannot be replayed, and an equal event can be a new one
-		notification(method, params)
-		return
-	}
-
-	// done before notification(), because the integration code can change params
-	hash := hashEvent(method, params)
-
-	if _, handled := handledEvents[hash]; handled {
-		return
-	}
-
-	// only events later than the position are replayed, so move it to before this one
-	// it stays there until a later event moves it on, because other events can be as late as this one
-	// a replay before then repeats events that were already forgotten, which is better than losing any
-	// that happens once: a replay is in the order of the timestamps, so its later events move the position on again
-	if !timestamp.After(replayPositions[method]) {
-		replayPositions[method] = timestamp.Add(-time.Millisecond)
-		storeReplay()
-	}
-
-	notification(method, params)
-
-	// store this last, so that the event is replayed if the client stops while handling it
-	handledEvents[hash] = HandledEvent{method, timestamp}
-	position := timestamp.Add(-replayOverlap)
-
-	// the server can send an event just before it reads a request to subscribe again, and then the replay
-	// the events handled before are remembered until the response, because that replay includes them
-	// after the response, it sends the replay before any newer event
-	if subscribing || position.Sub(replayPositions[method]) < replayStep {
-		storeHandledEvent(hash)
-		return
-	}
-
-	replayPositions[method] = position
-
-	for handledHash, event := range handledEvents {
-		if event.eventType == method && !event.timestamp.After(position) {
-			delete(handledEvents, handledHash)
-		}
-	}
-
-	storeReplay()
-}
-
-// A replayed event has the same hash, unless the user's access to its fields changed. It is then handled
-// again. Comparing only the timestamp and the record could drop one of two changes in the same millisecond.
-func hashEvent(method string, params map[string]interface{}) string {
-	// the keys are sorted, so their order in the message does not matter
+	// A replayed event has the same hash, unless the user's access to its fields changed. It is then handled
+	// again. Comparing only the timestamp and the record could drop one of two changes in the same millisecond.
+	// The keys are sorted, so their order in the message does not matter.
 	data, _ := json.Marshal([]interface{}{method, params})
 	hash := sha256.Sum256(data)
 
-	return base64.RawURLEncoding.EncodeToString(hash[:16])
+	return Event{method, params, base64.RawURLEncoding.EncodeToString(hash[:]), timestamp}
 }
 
-func heartbeat(c *websocket.Conn) {
-	if heartbeatTimer != nil {
-		heartbeatTimer.Stop()
+// Returns how long to wait before the event is replayed, or 0 when it was handled
+func handleEvent(event Event) time.Duration {
+	replay, position := moveBefore(event)
+
+	// without a valid timestamp, an equal event can be a new one, and the server does not replay it
+	if event.timestamp.IsZero() || !replay.remembers(event.hash) {
+		if err := callHandler(event); err != nil {
+			delay := addFailure(event)
+			fmt.Printf("Error handling event - reconnecting in %s to replay it: %v\n", delay, err)
+			return delay
+		}
+
+		clearFailures(event)
 	}
 
-	heartbeatTimer = time.AfterFunc(heartbeatTimeout, func() {
-		fmt.Println("No heartbeat received - closing the connection")
+	if event.timestamp.IsZero() {
+		return 0
+	}
 
-		// this ends the read in listen(), which then reconnects
-		c.Close()
-	})
+	// the first event shows that the replay started too late, so the position stays before it
+	if len(replay.handled) == 0 {
+		position = replay.from
+	}
+
+	// not past the present time, or one event with a wrong time would lose the later ones
+	latest := earlier(event.timestamp, now()).Add(-replayOverlap)
+
+	// never further back, because the events before the position can be forgotten
+	if latest.After(position) {
+		position = latest
+	}
+
+	if !position.Equal(replay.from) {
+		replay.from = position
+		replaysStored = false
+	}
+
+	if !replay.remembers(event.hash) {
+		replay.remember(event)
+		replaysStored = false
+	}
+
+	if !replaysStored {
+		storeReplays()
+	}
+
+	return 0
+}
+
+// A panic in the integration code counts as an error, so that it does not end the client
+func callHandler(event Event) (err error) {
+	defer func() {
+		if reason := recover(); reason != nil {
+			err = fmt.Errorf("panic: %v\n%s", reason, debug.Stack())
+		}
+	}()
+
+	return handler(event.method, event.params)
+}
+
+// The server replays only events later than the position, so this moves it to before the event until that is
+// handled. Returns the position from before the move.
+func moveBefore(event Event) (*Replay, time.Time) {
+	replay, ok := replays[event.method]
+
+	if !ok {
+		// the server sends only the event types subscribed to, which all have a replay
+		replay = &Replay{from: now()}
+		replays[event.method] = replay
+		replaysStored = false
+	}
+
+	position := replay.from
+
+	if event.timestamp.IsZero() {
+		return replay, position
+	}
+
+	if !event.timestamp.After(position) {
+		from := event.timestamp.Add(-time.Millisecond)
+
+		// the replay started too late for the first event of a type, so others before it can still arrive
+		// those from before FROM are not wanted
+		if len(replay.handled) == 0 {
+			start := event.timestamp.Add(-replayOverlap)
+
+			if limit, ok := parseTimestamp(os.Getenv("FROM")); ok && limit.After(start) {
+				start = limit
+			}
+
+			from = earlier(from, start)
+		}
+
+		replay.from = from
+		replaysStored = false
+	}
+
+	// before the event is handled, so that a client that stops during it replays it
+	if !replaysStored {
+		storeReplays()
+	}
+
+	return replay, position
+}
+
+func (r *Replay) remembers(hash string) bool {
+	for _, event := range r.handled {
+		if event.hash == hash {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r *Replay) remember(event Event) {
+	r.handled = append(r.handled, HandledEvent{event.hash, event.timestamp})
+	excess := len(r.handled) - maxHandledEvents
+
+	if excess <= 0 {
+		return
+	}
+
+	var kept []HandledEvent
+
+	// forgets the oldest first, but none that is still to come in a replay
+	for _, handled := range r.handled {
+		if excess > 0 && !handled.timestamp.After(r.from) {
+			excess--
+		} else {
+			kept = append(kept, handled)
+		}
+	}
+
+	r.handled = kept
+}
+
+// Returns how long to wait before the event is replayed
+func addFailure(event Event) time.Duration {
+	failure := Failure{event.hash, event.method, event.timestamp, 1}
+	var others []Failure
+
+	for _, other := range failures {
+		if other.hash == event.hash {
+			failure.count += other.count
+		} else {
+			others = append(others, other)
+		}
+	}
+
+	failures = append(others, failure)
+
+	return retryDelay(failure.count)
+}
+
+// Also clears those of earlier events of the type. They came before this one in the replay, so they no longer
+// fail, but can have another hash than when they did.
+func clearFailures(event Event) {
+	var others []Failure
+
+	for _, failure := range failures {
+		if failure.eventType != event.method || failure.timestamp.After(event.timestamp) {
+			others = append(others, failure)
+		}
+	}
+
+	failures = others
 }
 
 func eventTypes() []string {
 	var types []string
+	seen := make(map[string]bool)
 
 	for _, eventType := range strings.Split(os.Getenv("EVENTS"), ",") {
 		eventType = strings.TrimSpace(eventType)
 
-		if eventType != "" {
+		if eventType != "" && !seen[eventType] {
+			seen[eventType] = true
 			types = append(types, eventType)
 		}
 	}
 
 	return types
+}
+
+// The present time, as precise as a stored timestamp
+func now() time.Time {
+	return time.Now().UTC().Truncate(time.Millisecond)
+}
+
+func earlier(a time.Time, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+
+	return b
 }
 
 // Accepts every form of a timestamp that the server does
@@ -363,266 +751,179 @@ func parseTimestamp(value string) (time.Time, bool) {
 		timestamp, err := time.Parse("2006-01-02T15:04:05"+zone, value)
 
 		if err == nil {
-			return timestamp.UTC(), true
+			return timestamp.UTC().Truncate(time.Millisecond), true
 		}
 	}
 
 	return time.Time{}, false
 }
 
-// Returns false when the client cannot start, because FROM is needed but is not valid
-func loadReplay() bool {
-	positions := make(map[string]time.Time)
+func loadReplays() {
+	replays = make(map[string]*Replay)
 	data, err := os.ReadFile(".replay_timestamp")
 
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Println(err)
-		replayUnread = true
 	}
 
 	content := strings.TrimSpace(string(data))
-	shared, shared_ok := parseTimestamp(content)
 
-	if shared_ok {
+	if shared, ok := parseTimestamp(content); ok {
 		// earlier versions stored one timestamp for all event types
 		for _, eventType := range eventTypes() {
-			positions[eventType] = shared
+			replays[eventType] = &Replay{from: earlier(shared, now())}
 		}
 	} else {
-		for _, line := range strings.Split(content, "\n") {
-			fields := strings.Fields(line)
-
-			if len(fields) < 2 {
-				continue
-			}
-
-			timestamp, ok := parseTimestamp(fields[0])
-
-			if ok && len(fields) == 2 {
-				positions[fields[1]] = timestamp
-			} else if ok && len(fields) == 3 {
-				handledEvents[fields[1]] = HandledEvent{fields[2], timestamp}
-			}
-		}
+		loadStoredReplays(content)
 	}
 
-	if len(positions) == 0 && content != "" {
+	if len(replays) == 0 && content != "" {
 		fmt.Println("Invalid timestamp stored in \".replay_timestamp\"")
 	}
 
-	for eventType, position := range positions {
-		fmt.Println("Loaded replay timestamp from storage:", position.Format(timestampFormat), eventType)
+	for eventType, replay := range replays {
+		fmt.Println("Loaded replay timestamp from storage:", replay.from.Format(timestampFormat), eventType)
 	}
 
-	start := time.Now().UTC()
-	replayStored = !shared_ok && strings.HasSuffix(string(data), "\n")
+	// earlier than now, because the clock of the client can be ahead of the server's
+	start := now().Add(-replayOverlap)
+	from := os.Getenv("FROM")
+	missing := false
 
+	// also a type added to EVENTS after the others were stored
 	for _, eventType := range eventTypes() {
-		if _, ok := positions[eventType]; ok {
+		if replays[eventType] != nil {
 			continue
 		}
 
-		if from := os.Getenv("FROM"); from != "" {
-			var ok bool
-			start, ok = parseTimestamp(from)
+		missing = true
+
+		if from != "" {
+			timestamp, ok := parseTimestamp(from)
 
 			if !ok {
 				fmt.Println("Environment variable FROM is not a valid timestamp:", from)
-				return false
+				os.Exit(1)
 			}
 
+			start = earlier(timestamp, now())
 			fmt.Println("Loaded replay timestamp from environment:", from, eventType)
 		}
 
-		positions[eventType] = start
-		replayStored = false
+		replays[eventType] = &Replay{from: start}
 	}
 
-	replayPositions = positions
-
-	return true
+	replaysStored = !missing
 }
 
-// Without this, a restart before the first event is handled skips the events sent in between.
-// When FROM is set, a restart uses it again, so there is nothing to store.
-// A file that could not be read is left until an event is handled, as a restart before then can read it.
-func storeFirstReplay() {
-	if !replayStored && !replayUnread && os.Getenv("FROM") == "" {
-		storeReplay()
+// Each line has a timestamp and an event type, with a hash between them when it is of a handled event
+func loadStoredReplays(content string) {
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+
+		if len(fields) < 2 {
+			continue
+		}
+
+		timestamp, ok := parseTimestamp(fields[0])
+
+		if !ok {
+			continue
+		}
+
+		if len(fields) == 2 {
+			replays[fields[1]] = &Replay{from: timestamp}
+		} else if replay := replays[fields[2]]; replay != nil {
+			replay.handled = append(replay.handled, HandledEvent{fields[1], timestamp})
+		}
+	}
+
+	// a position that comes from a handled event is right, even when it is past the present time: the clock of
+	// the client is then behind, and events already handled would be handled again if it moved back
+	for _, replay := range replays {
+		if len(replay.handled) == 0 {
+			replay.from = earlier(replay.from, now())
+		}
 	}
 }
 
-func handledEventLine(hash string, event HandledEvent) string {
-	return event.timestamp.Format(timestampFormat) + " " + hash + " " + event.eventType + "\n"
-}
-
-// Adds a line to the file, because writing all of it for every event is slow when there are many
-func storeHandledEvent(hash string) {
-	if !replayStored {
-		storeReplay()
+// Without this, a restart before the first event arrives skips the events sent in between.
+// When FROM is set, a restart uses it again, and it would be ignored once a position is stored.
+func storeFirstReplays() {
+	if replaysStored || os.Getenv("FROM") != "" {
 		return
 	}
 
-	f, err := os.OpenFile(".replay_timestamp", os.O_WRONLY|os.O_APPEND, 0)
-
-	if err == nil {
-		_, err = f.WriteString(handledEventLine(hash, handledEvents[hash]))
-		f.Close()
-	}
-
-	if err != nil {
-		// the file was removed, or has part of the line
-		storeReplay()
+	// a file that cannot be read is left until an event arrives, as a restart before then may be able to read it
+	if _, err := os.ReadFile(".replay_timestamp"); err == nil || os.IsNotExist(err) {
+		storeReplays()
 	}
 }
 
-// The file has a line with the replay position and name of each event type, and then one with the timestamp,
-// hash and event type of each handled event. The positions go first, as a write that is cut short loses the end.
-// The new content is written over the last one, without emptying the file first,
-// so that the last one is kept if the client stops or the write fails
-func storeReplay() {
-	replayStored = false
-
-	var lines []string
-
-	for eventType, position := range replayPositions {
-		lines = append(lines, position.Format(timestampFormat)+" "+eventType+"\n")
+// Writes everything each time, to stay simple. The positions go first, as a write that is cut short loses the end.
+// The file is not emptied first, so that a failed write leaves the stored positions as they were.
+func storeReplays() {
+	if err := writeReplays(); err != nil {
+		fmt.Println(err)
+		replaysStored = false
+		return
 	}
 
-	sort.Strings(lines)
+	replaysStored = true
+}
 
-	for hash, event := range handledEvents {
-		lines = append(lines, handledEventLine(hash, event))
+func writeReplays() error {
+	var types []string
+
+	for eventType := range replays {
+		types = append(types, eventType)
 	}
 
-	content := strings.Join(lines, "")
+	sort.Strings(types)
 
+	var positions, handled strings.Builder
+
+	for _, eventType := range types {
+		replay := replays[eventType]
+		fmt.Fprintf(&positions, "%s %s\n", replay.from.Format(timestampFormat), eventType)
+
+		// a replay includes these, so a restarted client has to skip them
+		for _, event := range replay.handled {
+			if event.timestamp.After(replay.from) {
+				fmt.Fprintf(&handled, "%s %s %s\n", event.timestamp.Format(timestampFormat), event.hash, eventType)
+			}
+		}
+	}
+
+	content := positions.String() + handled.String()
 	f, err := os.OpenFile(".replay_timestamp", os.O_WRONLY|os.O_CREATE, 0666)
 
 	if err != nil {
-		fmt.Println(err)
-		return
+		return err
 	}
 
 	defer f.Close()
 
-	_, err = f.WriteString(content)
+	info, err := f.Stat()
 
 	if err != nil {
-		fmt.Println(err)
-		return
+		return err
 	}
 
-	// remove what is left of longer content
-	err = f.Truncate(int64(len(content)))
+	// spaces cover the rest of longer content, and are ignored when it is loaded if they cannot be cut off
+	padding := ""
 
-	if err != nil {
-		fmt.Println(err)
-		return
+	if excess := info.Size() - int64(len(content)); excess > 0 {
+		padding = strings.Repeat(" ", int(excess))
 	}
 
-	replayStored = true
-}
-
-// Sends one request for each replay position, with every event type that has it.
-// The server answers a request for event types that the user cannot access with an empty list, not an error.
-// It handles the requests at the same time and responds to each before its replay, so they can share one timeout.
-// A failure to subscribe again leaves the subscriptions as they were, so the client goes on without exiting.
-func subscribe(c *websocket.Conn, exitOnFailure bool) {
-	subscribedAt = time.Now()
-
-	var positions []string
-	typesByPosition := make(map[string][]string)
-
-	for _, eventType := range eventTypes() {
-		position := replayPositions[eventType].Format(timestampFormat)
-
-		if typesByPosition[position] == nil {
-			positions = append(positions, position)
-		}
-
-		typesByPosition[position] = append(typesByPosition[position], eventType)
+	if _, err := f.WriteString(content + padding); err != nil {
+		return err
 	}
 
-	for _, position := range positions {
-		sendSubscription(c, typesByPosition[position], position, exitOnFailure)
-	}
-}
-
-func sendSubscription(c *websocket.Conn, events []string, from string, exitOnFailure bool) {
-	outcome := "trying again later"
-
-	if exitOnFailure {
-		outcome = "exiting"
+	if err := f.Sync(); err != nil {
+		return err
 	}
 
-	request := JsonRpcRequest{
-		JsonRPC: "2.0",
-		Method:  "subscribe",
-		Params: struct {
-			Events []string `json:"events"`
-			From   string   `json:"from"`
-		}{
-			Events: events,
-			From:   from,
-		},
-		ID: uuid.NewString(),
-	}
-
-	pendingRequests[request.ID] = PendingRequest{
-		request: request,
-		success: func(result interface{}, id string) {
-			delete(pendingRequests, request.ID)
-			storeFirstReplay()
-			fmt.Println("Subscribed to the following events:", result)
-		},
-		failure: func(error interface{}, id string) {
-			delete(pendingRequests, request.ID)
-			fmt.Printf("Subscription request %s failed - %s\n", request.ID, outcome)
-
-			if exitOnFailure {
-				action <- EXIT
-			}
-		},
-		timeout: time.AfterFunc(responseTimeout, func() {
-			// this runs on its own goroutine, so it must not change pendingRequests
-			fmt.Printf("Subscription request %s timed out - %s\n", request.ID, outcome)
-
-			if exitOnFailure {
-				action <- EXIT
-			}
-		}),
-	}
-
-	c.WriteJSON(request)
-}
-
-func main() {
-	pendingRequests = make(map[string]PendingRequest)
-
-	action = make(chan int, 1)
-	interrupt := make(chan os.Signal, 1)
-	signal.Notify(interrupt, os.Interrupt)
-
-	connect()
-
-	for {
-		select {
-		case code := <-action:
-			if code == RECONNECT {
-				if heartbeatTimer != nil {
-					heartbeatTimer.Stop()
-				}
-
-				time.AfterFunc(time.Second, func() {
-					connect()
-				})
-			} else if code == EXIT {
-				os.Exit(0)
-			}
-
-		case <-interrupt:
-			os.Exit(0)
-		}
-	}
+	return f.Truncate(int64(len(content)))
 }
