@@ -24,7 +24,8 @@ The tests send made-up events to the real `notification()`, so in a copy with in
 run that code too. The client gets only the environment variables the tests set, not those of the
 shell. The event test relies on `notification()` printing the event.
 
-The 5 second subscription timeout and the 31 second heartbeat timeout are not tested.
+The heartbeat timeout is tested with a shorter `heartbeatTimeout`, which the child process sets from
+`SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT`. The 5 second subscription timeout is not tested.
 
 ## Configuration
 
@@ -50,7 +51,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   exits if the request fails or gets no response within 5 seconds.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client closes the connection and reconnects.
+  seconds without one, the client closes the connection. That ends the read in `listen()`, which
+  sends the only `RECONNECT`.
 - **Reconnect:** a failed dial or a dropped connection triggers a new connection after 1 second.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
