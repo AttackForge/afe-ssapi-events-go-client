@@ -189,6 +189,23 @@ func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	c.checkFrom(subscription, timestamp)
 }
 
+func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn := c.accept()
+	c.receive(conn)
+	conn.Close()
+
+	c.acceptSubscription()
+
+	// The dropped request was sent before this wait, which is as long as the subscription timeout
+	select {
+	case <-c.exited:
+		c.fail("The client exited after it subscribed again")
+	case <-time.After(5 * time.Second):
+	}
+}
+
 func TestReplaysFromTheFirstSubscriptionWhenNoEventWasHandled(t *testing.T) {
 	c := newClient(t)
 	delete(c.env, "FROM")

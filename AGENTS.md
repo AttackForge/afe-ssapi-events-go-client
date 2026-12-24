@@ -48,7 +48,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   it rather than reconnecting or exiting itself. `EXIT` always ends the process with code 0, even
   after an error.
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. It
-  exits if the request fails or gets no response within 5 seconds.
+  exits if the request fails or gets no response within 5 seconds. If the connection drops first, it
+  reconnects instead.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. That ends the read in `listen()`, which
