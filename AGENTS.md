@@ -81,7 +81,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Reconnect:** the client connects again 1 second after a connection ends. An attempt to connect can take
   30 seconds. The wait doubles, up to 1 minute, with each connection in a row that fails or ends before
   every subscribe request is answered, and with each further failure of the same event. After a `401` it is
-  5 minutes, because the server also sends that when it could not read the key. After a `403` or close code
+  5 minutes: the server refused the key, but can accept it again, for example once its owner is active again.
+  Older servers also send `401` when they could not read the key. After a `403` or close code
   `1008` the client exits, once it has handled the events it received. The client also reconnects every
   hour, because the server stops sending an event type when access to it is lost, and does not start again
   by itself. Subscribing again on the open connection would not end a replay under way.
