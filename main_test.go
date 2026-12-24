@@ -402,6 +402,27 @@ func TestMovesTheStartToBeforeAnEarlierFirstEvent(t *testing.T) {
 	}
 }
 
+func TestStoresTheStartBeforeAnEarlierFirstEventThatWaits(t *testing.T) {
+	c := newClient(t)
+	delete(c.env, "FROM")
+	c.control("block", "a")
+	c.control("block", "b")
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendEvent(conn, created, "a", "2026-01-02T03:10:00.000Z")
+	c.sendEvent(conn, created, "b", "2026-01-02T03:10:00.001Z")
+	c.sendEvent(conn, updated, "waiting", "2026-01-02T03:20:00.000Z")
+	c.waitForOutput("started a\n")
+	c.sendHeartbeat(conn)
+	c.release("block", "a")
+	c.waitForOutput("started b\n")
+	c.stop()
+	c.start()
+
+	_, requests := c.subscribed()
+	c.checkPositions(requests, created+" 2026-01-02T03:00:00.000Z", updated+" 2026-01-02T03:10:00.000Z")
+}
+
 // Scenario 5
 func TestDoesNotMoveTheStartToBeforeFROM(t *testing.T) {
 	c := newClient(t)
