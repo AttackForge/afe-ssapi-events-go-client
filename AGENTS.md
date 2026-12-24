@@ -55,8 +55,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
   (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
-  is stored before `notification()` runs, so an event whose handler fails is not guaranteed to be
-  replayed.
+  is stored after `notification()` returns, so an event is replayed if the client stops while
+  handling it. `notification()` can therefore receive the same event more than once.
 
 ## Conventions
 
