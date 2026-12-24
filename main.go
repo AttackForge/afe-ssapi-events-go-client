@@ -1,7 +1,7 @@
 package main
 
 import (
-	"crypto/tls"
+	// "crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -99,8 +99,9 @@ func connect() {
 
 	dialer := websocket.DefaultDialer
 
-	// uncomment the following to trust all certificates
-	dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	// uncomment the following, and the crypto/tls import, to trust all certificates
+	// this is not secure: anyone who can intercept the connection can read the API key
+	// dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 
 	c, _, err := dialer.Dial(url, headers)
 

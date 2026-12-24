@@ -36,6 +36,7 @@ In order to access the Self-Service Events API, you must meet the following cond
   * You must be provided with access to Events by the Administrators;
   * You must have Go installed
   * You must have Network access to your AttackForge Enterprise tenant
+  * The machine running the client must trust the TLS certificate of your AttackForge Enterprise tenant
 
 Your key is static and does not expire. You can request a new key at any time within the application.
 
