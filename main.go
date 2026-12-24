@@ -279,6 +279,8 @@ func handleEvent(method string, params map[string]interface{}) {
 	}
 
 	// only events later than the position are replayed, so move it to before this one
+	// it stays there until a later event moves it on, because other events can be as late as this one
+	// a replay before then repeats events that were already forgotten, which is better than losing any
 	if !timestamp.After(replayPositions[method]) {
 		replayPositions[method] = timestamp.Add(-time.Millisecond)
 		storeReplay()
