@@ -301,6 +301,7 @@ func handleEvent(method string, params map[string]interface{}, subscribing bool)
 
 	// the server can send an event just before it reads a request to subscribe again, and then the replay
 	// the events handled before are remembered until the response, because that replay includes them
+	// after the response, it sends the replay before any newer event
 	if subscribing || position.Sub(replayPositions[method]) < replayStep {
 		storeHandledEvent(hash)
 		return
