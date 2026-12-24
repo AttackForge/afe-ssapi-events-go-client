@@ -292,7 +292,8 @@ func (c *Connection) run() time.Time {
 			event := queue[0]
 			queue = queue[1:]
 
-			if failed {
+			// one without a valid timestamp is not replayed, so it is handled now
+			if failed && !event.timestamp.IsZero() {
 				// it waits for the replay, so that it is handled after the event that failed
 				moveBefore(event)
 				continue

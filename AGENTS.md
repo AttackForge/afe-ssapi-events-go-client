@@ -68,7 +68,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   order.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`, one
   at a time and in order. When it returns an error or panics, the client drops the connection, handles
-  none of the events queued after that one, and reconnects, so that they are all replayed.
+  none of the events queued after that one, and reconnects, so that they are all replayed. Queued events
+  without a valid timestamp are not replayed, so it handles those before it reconnects.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection.
 - **Queue:** at most 1000 events wait in memory to be handled. The client then stops reading, heartbeats
