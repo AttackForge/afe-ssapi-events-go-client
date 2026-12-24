@@ -25,7 +25,8 @@ run that code too. The client gets only the environment variables the tests set,
 shell. The event test relies on `notification()` printing the event.
 
 The heartbeat timeout is tested with a shorter `heartbeatTimeout`, which the child process sets from
-`SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT`. The 5 second subscription timeout is not tested.
+`SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT`, and subscribing again with a shorter `resubscribeInterval` from
+`SSAPI_EVENTS_TEST_RESUBSCRIBE_INTERVAL`. The 5 second subscription timeout is not tested.
 
 ## Configuration
 
@@ -37,7 +38,7 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` cannot be opened, so delete that file first if the client has already subscribed without `FROM`. |
+| `FROM` | no | ISO 8601 timestamp, with a time zone, to replay events from. Used as the client starts, for each event type without a valid position in `.replay_timestamp`, so delete that file first if the client has already subscribed without `FROM`. |
 
 ## How it works
 
@@ -47,23 +48,29 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Control flow:** `main()` loops on the `action` channel. Other code sends `RECONNECT` or `EXIT` to
   it rather than reconnecting or exiting itself. `EXIT` always ends the process with code 0, even
   after an error.
-- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. It
-  exits if the request fails or gets no response within 5 seconds. If the connection drops first, it
-  reconnects instead.
+- **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for
+  each different replay position, with the event types that have it. It exits if a request fails or gets
+  no response within 5 seconds. If the connection drops first, it reconnects instead. The server stops
+  sending an event type when access to it is lost, and does not start again by itself, so the client
+  subscribes again on the first heartbeat after an hour. A failure then is only logged.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection. That ends the read in `listen()`, which
   sends the only `RECONNECT`.
 - **Reconnect:** a failed dial or a dropped connection triggers a new connection after 1 second.
-- **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
-  directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
-  (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
-  is stored after `notification()` returns, so an event is replayed if the client stops while
-  handling it. `notification()` can therefore receive the same event more than once. When there is no
-  stored timestamp and no `FROM`, the time of the first subscription is stored once it succeeds. A
-  new timestamp is written over the last one without emptying the file first, so that a failed write
-  does not lose the last one. The file is not replaced by a rename, as it can be a symbolic link or
-  mounted on its own into a container.
+- **Replay:** each event type has a replay position of its own, which is the `params.timestamp` of its
+  last event and is sent as `from` on the next subscribe. With one for all, the other types would move it
+  on while the server is not sending a type, and what was missed of that type would be lost. A position is
+  stored after `notification()` returns, so an event is replayed if the client stops while handling it.
+  `notification()` can therefore receive the same event more than once. Events keep their order within a
+  type, but not between types with different positions.
+- **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position
+  and name of each event type. It is read only when the client starts. A file with only a timestamp, as
+  earlier versions wrote, is valid and applies to every event type. An event type without a valid stored
+  position starts from `FROM`, or else from the time the client started, which is stored once the first
+  subscription succeeds. New content is written over the last without emptying the file first, so that a
+  failed write does not lose the last positions. The file is not replaced by a rename, as it can be a
+  symbolic link or mounted on its own into a container.
 
 ## Conventions
 

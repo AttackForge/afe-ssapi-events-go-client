@@ -92,13 +92,21 @@ If your client is successfully subscribed to the events, you should see similar 
 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
+After a restart there can be several of these lines, because event types with different positions are
+subscribed to separately. The client also subscribes again every hour, so that events resume after your
+access to them was removed and then restored.
+
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
 
-The client stores its position in a file named .replay_timestamp, in the directory you run it from,
-and continues from there when it is restarted. To receive events from an earlier time instead,
-stop the client, delete that file, and set FROM when you start it,
-for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored while the file exists.
+The client stores its position for each event type in a file named .replay_timestamp, in the directory
+you run it from, and continues from there when it is restarted. The missed events of one type then arrive
+before those of another, so an update can arrive before the event that created the record.
+
+To receive events from an earlier time instead, stop the client, delete that file, and set FROM when you
+start it, for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored for event types with a position in
+the file. An event type that you add to EVENTS later has none, so it starts from FROM, or from the time
+the client starts.
 Keep FROM set until the first event arrives: with FROM set, the file is not created before then.
 
 You can now work on your integration code to start actioning these events.
