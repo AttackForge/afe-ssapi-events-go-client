@@ -100,15 +100,17 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   and is not replayed when it fails.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position and
   name of each event type, then one with the timestamp, hash and event type of each remembered event later
-  than its position. While events wait to be handled, the stored position is also before those of the type, so
-  that they are replayed if the client stops. The file is read only when the client starts. One with only a
-  timestamp, as earlier versions wrote, is valid and applies to every event type. A position later than the present time is
-  limited to it, unless the file has a remembered event of the type: the clock of the client is then
-  behind. An event type without a valid stored position starts from `FROM`, or else from ten minutes before
-  the client started, which is stored once the first subscription is answered. A file that exists but
-  cannot be read is not written then, only once an event arrives. New content is written over the last
-  without emptying the file first, so that a failed write does not lose the last positions. The file is not
-  replaced by a rename, as it can be a symbolic link or mounted on its own into a container.
+  than its position. When an event starts, the stored position is also before the events of the type that
+  wait, so that they are replayed if the client stops. An event that arrives during another is included only
+  when the next one starts, so if it was published very late and the client is killed before then, it is lost.
+  The file is read only when the client starts. One with only a timestamp, as earlier versions wrote, is valid
+  and applies to every event type. A position later than the present time is limited to it, unless the file
+  has a remembered event of the type: the clock of the client is then behind. An event type without a valid
+  stored position starts from `FROM`, or else from ten minutes before the client started, which is stored once
+  the first subscription is answered. A file that exists but cannot be read is not written then, only once an
+  event arrives. New content is written over the last without emptying the file first, so that a failed write
+  does not lose the last positions. The file is not replaced by a rename, as it can be a symbolic link or
+  mounted on its own into a container.
 
 ## Conventions
 
