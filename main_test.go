@@ -227,6 +227,25 @@ func TestReconnectsWhenTooManyEventsWaitForAnAnswer(t *testing.T) {
 	c.checkHandled(last, 1)
 }
 
+// Otherwise every connection could end in the same way, as skipping these events does not move the position
+func TestDoesNotReconnectWhenManyHandledEventsArriveBeforeTheAnswer(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.subscribed()
+	c.waitForHandled(c.sendEvents(conn, maxQueuedEvents))
+	conn.Close()
+
+	conn = c.accept()
+	first, second := c.subscription(conn), c.subscription(conn)
+	c.confirm(conn, first)
+	c.sendEvents(conn, maxQueuedEvents)
+	c.confirm(conn, second)
+	c.sendHeartbeat(conn)
+	c.sendEvent(conn, created, "end", "2026-01-02T04:01:00.000Z")
+	c.waitForHandled("end")
+	c.checkHandled("event0", 1)
+}
+
 func TestDeliversAnEventToNotification(t *testing.T) {
 	c := newClient(t)
 	c.start()

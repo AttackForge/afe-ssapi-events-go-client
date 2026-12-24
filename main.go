@@ -317,7 +317,12 @@ func (c *Connection) run() time.Time {
 		select {
 		case message, ok := <-receiving:
 			if ok {
-				if event, isEvent := c.receive(message); isEvent {
+				event, isEvent := c.receive(message)
+
+				// events handled before do not count towards the limit below: a replay with that many would reach it on
+				// every connection, as skipping them does not move the position
+				// no event is being handled before the answers, so this can use the replays
+				if isEvent && (c.answered || !handledBefore(event)) {
 					queue = append(queue, event)
 
 					// the answer comes after these events, which are not handled before it while the connection is open
@@ -577,8 +582,7 @@ func handleEvent(event Event) time.Duration {
 
 	replay, position := moveBefore(event)
 
-	// without a valid timestamp, an equal event can be a new one, and the server does not replay it
-	if event.timestamp.IsZero() || !replay.remembers(event.hash) {
+	if !handledBefore(event) {
 		if err := callHandler(event); err != nil {
 			delay := addFailure(event)
 			fmt.Printf("Error handling event - reconnecting in %s to replay it: %v\n", delay, err)
@@ -620,6 +624,13 @@ func handleEvent(event Event) time.Duration {
 	}
 
 	return 0
+}
+
+// Without a valid timestamp, an equal event can be a new one, and the server does not replay it
+func handledBefore(event Event) bool {
+	replay := replays[event.method]
+
+	return replay != nil && !event.timestamp.IsZero() && replay.remembers(event.hash)
 }
 
 // A panic in the integration code counts as an error, so that it does not end the client
