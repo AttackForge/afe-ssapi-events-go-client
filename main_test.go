@@ -26,6 +26,7 @@ const (
 	runClient           = "SSAPI_EVENTS_TEST_RUN_CLIENT"
 	setHeartbeatTimeout = "SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT"
 	setResubscribe      = "SSAPI_EVENTS_TEST_RESUBSCRIBE_INTERVAL"
+	setResponseTimeout  = "SSAPI_EVENTS_TEST_RESPONSE_TIMEOUT"
 	apiKey              = "test-key"
 	from                = "2026-01-01T00:00:00.000Z"
 	created             = "vulnerability-created"
@@ -38,6 +39,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv(runClient) != "" {
 		setDuration(&heartbeatTimeout, setHeartbeatTimeout)
 		setDuration(&resubscribeInterval, setResubscribe)
+		setDuration(&responseTimeout, setResponseTimeout)
 
 		main()
 		return
@@ -144,6 +146,36 @@ func TestExitsWhenTheSubscriptionIsRejected(t *testing.T) {
 
 	c.waitForExit()
 	c.waitForOutput("Subscription request " + id + " failed")
+}
+
+func TestExitsWhenTheSubscriptionIsNotAnswered(t *testing.T) {
+	c := newClient(t)
+	c.env[setResponseTimeout] = "500ms"
+	c.start()
+	id := c.receive(c.accept())["id"].(string)
+
+	c.waitForExit()
+	c.waitForOutput("Subscription request " + id + " timed out - exiting")
+}
+
+// The replay for one request can be sent before the response to the next
+func TestWaitsForAResponseBehindEvents(t *testing.T) {
+	c := newClient(t)
+	c.env[setResponseTimeout] = "2s"
+	c.store("2026-01-02T03:00:00.000Z " + created + "\n2026-01-03T03:00:00.000Z " + updated + "\n")
+	c.start()
+	conn := c.accept()
+	first, second := c.receive(conn), c.receive(conn)
+	c.send(conn, message{"id": first["id"], "result": []string{created}})
+
+	// Longer than the timeout in total
+	for i := 0; i < 6; i++ {
+		time.Sleep(500 * time.Millisecond)
+		c.sendEvent(conn, created, "2026-01-02T04:00:00.000Z")
+	}
+
+	c.send(conn, message{"id": second["id"], "result": []string{updated}})
+	c.waitForOutput("Subscribed to the following events: [" + updated + "]")
 }
 
 func TestAnswersAHeartbeat(t *testing.T) {

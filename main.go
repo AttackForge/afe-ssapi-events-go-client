@@ -49,6 +49,9 @@ var heartbeatTimeout = 31 * time.Second
 var heartbeatTimer *time.Timer
 var pendingRequests map[string]PendingRequest
 
+// how long to wait for the response to a subscription request, not counting the time that events take
+var responseTimeout = 5 * time.Second
+
 // subscribing again restores event types that the server stopped sending while access to them was lost
 var resubscribeInterval = time.Hour
 var subscribedAt time.Time
@@ -192,7 +195,9 @@ func listen(c *websocket.Conn) {
 			error, error_ok := payload["error"]
 
 			if method_ok && !id_ok {
+				resume := pauseResponseTimeouts()
 				handleEvent(method.(string), payload["params"].(map[string]interface{}))
+				resume()
 			} else if method_ok && id_ok {
 				if method == "heartbeat" {
 					c.WriteJSON(JsonRpcResponse{
@@ -235,6 +240,25 @@ func listen(c *websocket.Conn) {
 	}
 
 	action <- RECONNECT
+}
+
+// The response to a request can be waiting behind the events replayed for an earlier one, so handling an event
+// must not use up the time allowed for it. Returns a function that starts the wait for each response again.
+func pauseResponseTimeouts() func() {
+	var paused []*time.Timer
+
+	for _, pendingRequest := range pendingRequests {
+		// false when it already timed out
+		if pendingRequest.timeout.Stop() {
+			paused = append(paused, pendingRequest.timeout)
+		}
+	}
+
+	return func() {
+		for _, timer := range paused {
+			timer.Reset(responseTimeout)
+		}
+	}
 }
 
 func handleEvent(method string, params map[string]interface{}) {
@@ -517,7 +541,7 @@ func sendSubscription(c *websocket.Conn, events []string, from string, exitOnFai
 				action <- EXIT
 			}
 		},
-		timeout: time.AfterFunc(5*time.Second, func() {
+		timeout: time.AfterFunc(responseTimeout, func() {
 			// this runs on its own goroutine, so it must not change pendingRequests
 			fmt.Printf("Subscription request %s timed out - %s\n", request.ID, outcome)
 
