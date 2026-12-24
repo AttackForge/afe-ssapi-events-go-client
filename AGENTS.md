@@ -58,7 +58,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   directory, and is sent as `from` on the next subscribe. Only a 24-character timestamp
   (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
   is stored after `notification()` returns, so an event is replayed if the client stops while
-  handling it. `notification()` can therefore receive the same event more than once.
+  handling it. `notification()` can therefore receive the same event more than once. When there is no
+  stored timestamp and no `FROM`, the time of the first subscription is stored once it succeeds.
 
 ## Conventions
 

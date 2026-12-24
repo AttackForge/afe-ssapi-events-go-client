@@ -204,7 +204,7 @@ func heartbeat(c *websocket.Conn) {
 }
 
 func loadReplayTimestamp() string {
-	timestamp := time.Now().Format(time.RFC3339)
+	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 
 	f, err := os.Open(".replay_timestamp")
 
@@ -237,6 +237,17 @@ func loadReplayTimestamp() string {
 	return timestamp
 }
 
+// Without this, a restart before the first event is handled skips the events sent in between.
+// When FROM is set, a restart uses it again, so there is nothing to store.
+func storeFirstReplayTimestamp(timestamp string) {
+	_, from_ok := os.LookupEnv("FROM")
+	_, err := os.Stat(".replay_timestamp")
+
+	if !from_ok && os.IsNotExist(err) {
+		storeReplayTimestamp(timestamp)
+	}
+}
+
 func storeReplayTimestamp(timestamp string) {
 	f, err := os.Create(".replay_timestamp")
 
@@ -260,6 +271,8 @@ func subscribe(c *websocket.Conn) {
 		events[i] = strings.Trim(events[i], " ")
 	}
 
+	from := loadReplayTimestamp()
+
 	request := JsonRpcRequest{
 		JsonRPC: "2.0",
 		Method:  "subscribe",
@@ -268,7 +281,7 @@ func subscribe(c *websocket.Conn) {
 			From   string   `json:"from"`
 		}{
 			Events: events,
-			From:   loadReplayTimestamp(),
+			From:   from,
 		},
 		ID: uuid.NewString(),
 	}
@@ -277,6 +290,7 @@ func subscribe(c *websocket.Conn) {
 		request: request,
 		success: func(result interface{}, id string) {
 			delete(pendingRequests, request.ID)
+			storeFirstReplayTimestamp(from)
 			fmt.Println("Subscribed to the following events:", result)
 		},
 		failure: func(error interface{}, id string) {
