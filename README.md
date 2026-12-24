@@ -2,7 +2,7 @@
 ## Go Client v1.0.0
 
   * [Git](https://github.com/AttackForge/afe-ssapi-events-go-client.git)
-  * [Support](https://support.attackforge.com/attackforge-enterprise/modules/self-service-events-api/getting-started)
+  * [Support](https://support.attackforge.com/app/automations-and-integrations/self-service-events-api)
 
 ## Overview
 
