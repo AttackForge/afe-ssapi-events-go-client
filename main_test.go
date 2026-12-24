@@ -752,6 +752,25 @@ func TestReplaysTheEventsQueuedAfterAFailedOne(t *testing.T) {
 	c.checkPositions(requests, created+" 2026-01-02T01:59:59.999Z", updated+" 2026-01-02T00:59:59.999Z")
 }
 
+// The server does not replay it
+func TestHandlesAnEventWithoutATimestampQueuedAfterAFailedOne(t *testing.T) {
+	c := newClient(t)
+	c.control("block", "a")
+	c.control("fail", "a")
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendEvent(conn, created, "a", "2026-01-02T03:10:00.000Z")
+	c.send(conn, message{"method": created, "params": message{"id": "b"}})
+	c.sendEvent(conn, created, "c", "2026-01-02T03:10:00.001Z")
+	c.waitForOutput("started a\n")
+	c.sendHeartbeat(conn)
+	c.release("block", "a")
+
+	c.subscribed()
+	c.checkHandled("b", 1)
+	c.checkHandled("c", 0)
+}
+
 // Scenarios 17 and 18
 func TestAsksLastForAnEventTypeThatFailedTwiceUntilItSucceeds(t *testing.T) {
 	c := newClient(t)
