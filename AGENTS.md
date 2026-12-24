@@ -74,7 +74,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   seconds without one, the client closes the connection.
 - **Queue:** at most 1000 events wait in memory to be handled. The client then stops reading, heartbeats
   included, until one is handled. If that takes too long for the heartbeat, the client reconnects once the
-  waiting events are handled, and the rest are replayed. When that many events that were not handled before
+  waiting events are handled, and the rest are replayed. The time to answer a subscribe request starts again
+  once the client reads on. When that many events that were not handled before
   arrive before every subscribe request is answered, it closes the connection at once, because it could not
   read the answer. That does not count as a failed connection.
 - **Reconnect:** the client connects again 1 second after a connection ends. An attempt to connect can take
