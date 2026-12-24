@@ -83,6 +83,20 @@ func TestSendsTheAPIKeyAndSubscribesToTheEvents(t *testing.T) {
 	c.waitForOutput("Subscribed to the following events:")
 }
 
+func TestDoesNotConnectWhenTheCertificateIsNotTrusted(t *testing.T) {
+	c := newClient(t)
+	delete(c.env, "SSL_CERT_FILE")
+	c.start()
+
+	c.waitForOutput("x509: ")
+
+	select {
+	case <-c.connections:
+		c.fail("The client connected to a server it does not trust")
+	default:
+	}
+}
+
 func TestExitsWhenTheSubscriptionIsRejected(t *testing.T) {
 	c := newClient(t)
 	c.start()

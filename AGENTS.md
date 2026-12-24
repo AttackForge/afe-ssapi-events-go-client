@@ -17,7 +17,8 @@ gofmt -l .
 `main_test.go` runs the client as a child process in a temporary directory, against a mock of the
 Events API on localhost. The child process is the test binary, which calls `main()` when
 `SSAPI_EVENTS_TEST_RUN_CLIENT` is set. The client always connects with `wss://`, so the tests point
-`SSL_CERT_FILE` at the mock's certificate. Go ignores that variable on macOS and Windows.
+`SSL_CERT_FILE` at the mock's certificate. Go ignores that variable on macOS and Windows, so
+there every test that connects to the mock fails.
 
 The tests send made-up events to the real `notification()`, so in a copy with integration code they
 run that code too. The client gets only the environment variables the tests set, not those of the
@@ -65,8 +66,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   replies, and a panic in it ends the process.
 - `gorilla/websocket` allows only one concurrent writer. After `subscribe()`, only `listen()` writes
   to the connection; writing from another goroutine needs a lock.
-- `connect()` currently sets `InsecureSkipVerify: true`, so the server's certificate is not verified,
-  although the comment above that line reads as if this were opt-in. Do not copy it elsewhere.
+- The client verifies the server's certificate. The `InsecureSkipVerify` line in `connect()` and the
+  `crypto/tls` import it needs are an opt-in for customers: keep both commented out.
 - `go.mod` declares Go 1.16. Do not use newer language features without raising it.
 - Avoid adding dependencies.
 - `.replay_timestamp` and the built binary are git-ignored. Do not commit them. Deleting
