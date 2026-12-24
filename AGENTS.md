@@ -73,8 +73,9 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   seconds without one, the client closes the connection.
 - **Queue:** at most 1000 events wait in memory to be handled. The client then stops reading, heartbeats
   included, until one is handled. If that takes too long for the heartbeat, the client reconnects once the
-  waiting events are handled, and the rest are replayed. When that many events arrive before every subscribe
-  request is answered, it closes the connection at once, because it could not read the answer.
+  waiting events are handled, and the rest are replayed. When that many events that were not handled before
+  arrive before every subscribe request is answered, it closes the connection at once, because it could not
+  read the answer.
 - **Reconnect:** the client connects again 1 second after a connection ends. An attempt to connect can take
   30 seconds. The wait doubles, up to 1 minute, with each connection in a row that fails or ends before
   every subscribe request is answered, and with each further failure of the same event. After a `401` it is
@@ -117,7 +118,7 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - `gorilla/websocket` allows only one concurrent writer. Only the goroutine of `Connection.run()` writes to
   the connection; writing from another goroutine needs a lock.
 - The replay state (`replays`, `replaysStored`, `failures`, `waiting`) has no lock. The goroutine that handles
-  an event owns it while it runs, and `run()` must not use it until then.
+  an event owns it while it runs, and `run()` must not use it during that time.
 - The client verifies the server's certificate. The `InsecureSkipVerify` line in `connect()` and the
   `crypto/tls` import it needs are an opt-in for customers: keep both commented out.
 - `go.mod` declares Go 1.16. Do not use newer language features without raising it.
