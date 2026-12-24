@@ -1,0 +1,387 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Runs the client as a child process against a local mock of the Events API.
+// The made-up events reach notification(), so any integration code there runs on them.
+
+const (
+	runClient = "SSAPI_EVENTS_TEST_RUN_CLIENT"
+	apiKey    = "test-key"
+	from      = "2026-01-01T00:00:00.000Z"
+	timeout   = 15 * time.Second
+)
+
+// The child process is this test binary, started again with runClient set
+func TestMain(m *testing.M) {
+	if os.Getenv(runClient) != "" {
+		main()
+		return
+	}
+
+	os.Exit(m.Run())
+}
+
+func TestExitsWhenARequiredVariableIsMissing(t *testing.T) {
+	for _, name := range []string{"HOSTNAME", "EVENTS", "X_SSAPI_KEY"} {
+		name := name
+
+		t.Run(name, func(t *testing.T) {
+			c := newClient(t)
+			delete(c.env, name)
+			c.start()
+
+			c.waitForExit()
+			c.waitForOutput("Environment variable " + name + " is undefined")
+		})
+	}
+}
+
+func TestSendsTheAPIKeyAndSubscribesToTheEvents(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, subscription := c.acceptSubscription()
+
+	if path := conn.request.URL.Path; path != "/api/ss/events" {
+		t.Errorf("path = %q", path)
+	}
+
+	if key := conn.request.Header.Get("X-SSAPI-KEY"); key != apiKey {
+		t.Errorf("X-SSAPI-KEY = %q, want %q", key, apiKey)
+	}
+
+	if subscription["jsonrpc"] != "2.0" || subscription["method"] != "subscribe" {
+		t.Errorf("not a subscribe request: %v", subscription)
+	}
+
+	want := message{
+		"events": []interface{}{"vulnerability-created", "vulnerability-updated"},
+		"from":   from,
+	}
+
+	if !reflect.DeepEqual(subscription["params"], map[string]interface{}(want)) {
+		t.Errorf("params = %v, want %v", subscription["params"], want)
+	}
+
+	c.waitForOutput("Subscribed to the following events:")
+}
+
+func TestExitsWhenTheSubscriptionIsRejected(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn := c.accept()
+	id := c.receive(conn)["id"].(string)
+
+	c.send(conn, message{"id": id, "error": message{"code": -32000, "message": "rejected"}})
+
+	c.waitForExit()
+	c.waitForOutput("Subscription request " + id + " failed")
+}
+
+func TestAnswersAHeartbeat(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptSubscription()
+
+	c.send(conn, message{"method": "heartbeat", "id": "heartbeat-1"})
+	reply := c.receive(conn)
+
+	if reply["jsonrpc"] != "2.0" || reply["id"] != "heartbeat-1" {
+		t.Errorf("not a reply to the heartbeat: %v", reply)
+	}
+
+	result, _ := reply["result"].(string)
+
+	if _, err := time.Parse(time.RFC3339, result); err != nil {
+		t.Errorf("result is not a timestamp: %v", err)
+	}
+}
+
+// Relies on notification() printing the event
+func TestDeliversAnEventToNotification(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptSubscription()
+
+	params := message{
+		"timestamp":     "2026-01-02T03:04:05.678Z",
+		"vulnerability": message{"id": "example"},
+	}
+	c.send(conn, message{"method": "vulnerability-created", "params": params})
+
+	want, err := json.MarshalIndent(params, "", "  ")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.waitForOutput("method: vulnerability-created\n")
+	c.waitForOutput(string(want))
+}
+
+func TestReplaysFromTheStoredTimestamp(t *testing.T) {
+	c := newClient(t)
+	timestamp := "2026-01-02T03:04:05.678Z"
+
+	err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(timestamp), 0600)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.start()
+	_, subscription := c.acceptSubscription()
+	c.checkFrom(subscription, timestamp)
+}
+
+func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptSubscription()
+
+	timestamp := "2026-01-02T03:04:05.678Z"
+	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": timestamp}})
+	conn.Close()
+
+	_, subscription := c.acceptSubscription()
+	c.checkFrom(subscription, timestamp)
+}
+
+type message map[string]interface{}
+
+// A connection the client made to the mock server
+type connection struct {
+	*websocket.Conn
+	request *http.Request
+}
+
+// Output of the client, which is read while the client still writes to it
+type output struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+
+	return o.buffer.Write(p)
+}
+
+func (o *output) String() string {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+
+	return o.buffer.String()
+}
+
+type client struct {
+	t           *testing.T
+	directory   string
+	env         map[string]string
+	connections chan connection
+	output      output
+	exited      chan struct{}
+	exitError   error
+}
+
+// Starts the mock server, and prepares a client that connects to it
+func newClient(t *testing.T) *client {
+	c := &client{
+		t: t,
+		// The client stores .replay_timestamp in its working directory
+		directory:   t.TempDir(),
+		connections: make(chan connection, 10),
+		exited:      make(chan struct{}),
+	}
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+
+		if err == nil {
+			c.connections <- connection{conn, r}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	address, err := url.Parse(server.URL)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The client always connects using TLS, so give it the certificate of the server to trust
+	certificate := filepath.Join(t.TempDir(), "cert.pem")
+	block := &pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}
+
+	if err := os.WriteFile(certificate, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Not the environment of the shell, which can hold credentials for an integration
+	c.env = map[string]string{
+		runClient:       "1",
+		"SSL_CERT_FILE": certificate,
+		"HOSTNAME":      address.Hostname(),
+		"PORT":          address.Port(),
+		"EVENTS":        "vulnerability-created, vulnerability-updated",
+		"X_SSAPI_KEY":   apiKey,
+		"FROM":          from,
+	}
+
+	return c
+}
+
+func (c *client) start() {
+	c.t.Helper()
+
+	executable, err := os.Executable()
+
+	if err != nil {
+		c.t.Fatal(err)
+	}
+
+	cmd := exec.Command(executable)
+	cmd.Dir = c.directory
+	cmd.Stdout = &c.output
+	cmd.Stderr = &c.output
+
+	for name, value := range c.env {
+		cmd.Env = append(cmd.Env, name+"="+value)
+	}
+
+	if err := cmd.Start(); err != nil {
+		c.t.Fatal(err)
+	}
+
+	go func() {
+		c.exitError = cmd.Wait()
+		close(c.exited)
+	}()
+
+	// Runs before the server stops and the directory is removed, which the client still uses
+	c.t.Cleanup(func() {
+		cmd.Process.Kill()
+		<-c.exited
+	})
+}
+
+func (c *client) fail(reason string) {
+	c.t.Helper()
+	c.t.Fatalf("%s. Output of the client:\n%s", reason, c.output.String())
+}
+
+// The client exits with code 0 even after an error, so any other code is a crash
+func (c *client) waitForExit() {
+	c.t.Helper()
+
+	select {
+	case <-c.exited:
+		if c.exitError != nil {
+			c.fail("The client crashed: " + c.exitError.Error())
+		}
+	case <-time.After(timeout):
+		c.fail("Timed out waiting for the client to exit")
+	}
+}
+
+func (c *client) waitForOutput(text string) {
+	c.t.Helper()
+
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		if strings.Contains(c.output.String(), text) {
+			return
+		}
+
+		select {
+		case <-c.exited:
+			// The output is complete once the client has exited
+			if !strings.Contains(c.output.String(), text) {
+				c.fail("The client exited without printing: " + text)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	c.fail("Timed out waiting for the client to print: " + text)
+}
+
+func (c *client) accept() connection {
+	c.t.Helper()
+
+	select {
+	case conn := <-c.connections:
+		c.t.Cleanup(func() { conn.Close() })
+		return conn
+	case <-c.exited:
+		c.fail("The client exited instead of connecting")
+	case <-time.After(timeout):
+		c.fail("Timed out waiting for the client to connect")
+	}
+
+	return connection{}
+}
+
+// Waits for the client to connect and subscribe, and confirms the subscription
+func (c *client) acceptSubscription() (connection, message) {
+	c.t.Helper()
+
+	conn := c.accept()
+	subscription := c.receive(conn)
+	params, _ := subscription["params"].(map[string]interface{})
+	c.send(conn, message{"id": subscription["id"], "result": params["events"]})
+
+	return conn, subscription
+}
+
+func (c *client) receive(conn connection) message {
+	c.t.Helper()
+
+	var received message
+	conn.SetReadDeadline(time.Now().Add(timeout))
+
+	if err := conn.ReadJSON(&received); err != nil {
+		c.fail("No message from the client: " + err.Error())
+	}
+
+	return received
+}
+
+func (c *client) send(conn connection, m message) {
+	c.t.Helper()
+
+	m["jsonrpc"] = "2.0"
+
+	if err := conn.WriteJSON(m); err != nil {
+		c.fail("Could not send to the client: " + err.Error())
+	}
+}
+
+func (c *client) checkFrom(subscription message, want string) {
+	c.t.Helper()
+
+	params, _ := subscription["params"].(map[string]interface{})
+
+	if params["from"] != want {
+		c.t.Errorf("from = %v, want %v", params["from"], want)
+	}
+}

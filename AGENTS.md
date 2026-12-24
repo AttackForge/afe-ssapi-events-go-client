@@ -9,12 +9,21 @@ This repository is public: never commit API keys, tenant hostnames or event data
 ```sh
 go build
 HOSTNAME="<tenant host>" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="<key>" ./afe-ssapi-events-go-client
+go test
 go vet ./...
 gofmt -l .
 ```
 
-There are no tests. Checking behaviour needs a tenant and an API key, or a local mock WebSocket
-server. The client always connects with `wss://`, so a mock needs a certificate.
+`main_test.go` runs the client as a child process in a temporary directory, against a mock of the
+Events API on localhost. The child process is the test binary, which calls `main()` when
+`SSAPI_EVENTS_TEST_RUN_CLIENT` is set. The client always connects with `wss://`, so the tests point
+`SSL_CERT_FILE` at the mock's certificate. Go ignores that variable on macOS and Windows.
+
+The tests send made-up events to the real `notification()`, so in a copy with integration code they
+run that code too. The client gets only the environment variables the tests set, not those of the
+shell. The event test relies on `notification()` printing the event.
+
+The 5 second subscription timeout and the 31 second heartbeat timeout are not tested.
 
 ## Configuration
 
@@ -30,8 +39,8 @@ All configuration is through environment variables:
 
 ## How it works
 
-Everything is in `main.go` (`gorilla/websocket` for the connection, `google/uuid` for request IDs).
-It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
+The whole client is in `main.go` (`gorilla/websocket` for the connection, `google/uuid` for request
+IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Control flow:** `main()` loops on the `action` channel. Other code sends `RECONNECT` or `EXIT` to
   it rather than reconnecting or exiting itself. `EXIT` always ends the process with code 0, even
