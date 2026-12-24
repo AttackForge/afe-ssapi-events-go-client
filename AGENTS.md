@@ -70,10 +70,14 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   at a time and in order. When it returns an error or panics, the client drops the connection, handles
   none of the events queued after that one, and reconnects, so that they are all replayed. Queued events
   without a valid timestamp are not replayed, so it handles those before it reconnects.
-- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client closes the connection.
+- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31 seconds in
+  which nothing arrives, the client closes the connection. A part of a message counts too, because a
+  heartbeat waits behind the events that the server sent before it, and a large one can take longer than that
+  on a slow link. The server closes a connection that has not replied by the time its next heartbeat is due.
+  The client cannot see that a heartbeat is waiting, so 10 seconds after each reply it sends another one that
+  no heartbeat asked for, with a null `id`. The server takes a reply with any `id`.
 - **Queue:** at most 1000 events wait in memory to be handled. The client then stops reading, heartbeats
-  included, until one is handled. If that takes too long for the heartbeat, the client reconnects once the
+  included, until one is handled. If it then reads nothing for 31 seconds, the client reconnects once the
   waiting events are handled, and the rest are replayed. The time to answer a subscribe request starts again
   once the client reads on. When that many events that were not handled before
   arrive before every subscribe request is answered, it closes the connection at once, because it could not

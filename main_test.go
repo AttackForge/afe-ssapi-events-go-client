@@ -29,6 +29,7 @@ const (
 	runClient            = "SSAPI_EVENTS_TEST_RUN_CLIENT"
 	setConnectTimeout    = "SSAPI_EVENTS_TEST_CONNECT_TIMEOUT"
 	setHeartbeatTimeout  = "SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT"
+	setReplyInterval     = "SSAPI_EVENTS_TEST_REPLY_INTERVAL"
 	setSubscribeTimeout  = "SSAPI_EVENTS_TEST_SUBSCRIBE_TIMEOUT"
 	setReconnectInterval = "SSAPI_EVENTS_TEST_RECONNECT_INTERVAL"
 	setUnauthorizedDelay = "SSAPI_EVENTS_TEST_UNAUTHORIZED_DELAY"
@@ -45,6 +46,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv(runClient) != "" {
 		setDuration(&connectTimeout, setConnectTimeout)
 		setDuration(&heartbeatTimeout, setHeartbeatTimeout)
+		setDuration(&replyInterval, setReplyInterval)
 		setDuration(&subscribeTimeout, setSubscribeTimeout)
 		setDuration(&reconnectInterval, setReconnectInterval)
 		setDuration(&unauthorizedDelay, setUnauthorizedDelay)
@@ -1182,6 +1184,76 @@ func TestReconnectsOnceWhenTheHeartbeatStops(t *testing.T) {
 	c.checkNoConnection(time.Second, "The client connected twice after one heartbeat timeout")
 }
 
+func TestHandlesAnEventThatTakesLongerThanTheHeartbeatTimeoutToArrive(t *testing.T) {
+	c := newClient(t)
+	c.env[setHeartbeatTimeout] = "1s"
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendSlowly(conn, created, "a", "2026-01-02T03:10:00.000Z", 2500*time.Millisecond)
+	c.waitForHandled("a")
+
+	if strings.Contains(c.output.String(), "No heartbeat received") {
+		c.fail("The client closed the connection while the event arrived")
+	}
+
+	// Nothing more arrives
+	c.waitForOutput("No heartbeat received - closing the connection")
+}
+
+// The server closes a connection without a reply for too long, and its heartbeat waits behind the event
+func TestRepliesToTheServerWhileAnEventArrives(t *testing.T) {
+	c := newClient(t)
+	c.env[setReplyInterval] = "400ms"
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendSlowly(conn, created, "a", "2026-01-02T03:10:00.000Z", 2*time.Second)
+	c.send(conn, message{"method": "heartbeat", "id": "heartbeat"})
+	early := 0
+
+	for {
+		reply := c.receive(conn)
+		result, _ := reply["result"].(string)
+
+		if _, ok := parseTimestamp(result); !ok {
+			c.fail(fmt.Sprint("Not a reply with a timestamp: ", reply))
+		}
+
+		if reply["id"] == "heartbeat" {
+			break
+		}
+
+		if id, found := reply["id"]; !found || id != nil {
+			c.fail(fmt.Sprint("Not a reply with a null ID: ", reply))
+		}
+
+		early++
+	}
+
+	if early < 2 || early > 6 {
+		c.fail(fmt.Sprintf("The client sent %d replies while the event arrived", early))
+	}
+
+	c.waitForHandled("a")
+}
+
+func TestRepliesToTheServerWhileNothingArrives(t *testing.T) {
+	c := newClient(t)
+	c.env[setReplyInterval] = "1s"
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendHeartbeat(conn)
+	last := time.Now()
+
+	for i := 0; i < 2; i++ {
+		if reply := c.receive(conn); reply["result"] == nil || reply["id"] != nil {
+			c.fail(fmt.Sprint("Not a reply with a null ID: ", reply))
+		}
+
+		c.checkWait(last, time.Now(), time.Second)
+		last = time.Now()
+	}
+}
+
 type message map[string]interface{}
 
 // A connection the client made to the mock server
@@ -1489,6 +1561,33 @@ func (c *client) checkOrder(requests []subscription, want ...string) {
 func (c *client) sendEvent(conn connection, method string, id string, timestamp string) {
 	c.t.Helper()
 	c.send(conn, message{"method": method, "params": message{"id": id, "timestamp": timestamp}})
+}
+
+// Sends an event as one message that arrives in parts over some time, as on a slow link
+func (c *client) sendSlowly(conn connection, method string, id string, timestamp string, duration time.Duration) {
+	c.t.Helper()
+
+	const parts = 25
+	data, err := json.Marshal(message{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  message{"id": id, "timestamp": timestamp, "padding": strings.Repeat("x", 1000)},
+	})
+
+	if err != nil {
+		c.t.Fatal(err)
+	}
+
+	// The header of a final text frame with a length of 16 bits
+	frame := append([]byte{0x81, 126, byte(len(data) >> 8), byte(len(data))}, data...)
+
+	for i := 0; i < parts; i++ {
+		if _, err := conn.UnderlyingConn().Write(frame[len(frame)*i/parts : len(frame)*(i+1)/parts]); err != nil {
+			c.fail("Could not send to the client: " + err.Error())
+		}
+
+		time.Sleep(duration / parts)
+	}
 }
 
 // Sends a number of different events, and returns the ID of the last
