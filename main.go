@@ -41,6 +41,8 @@ type PendingRequest struct {
 	timeout *time.Timer
 }
 
+// how long to wait for a heartbeat from the server before reconnecting
+var heartbeatTimeout = 31 * time.Second
 var heartbeatTimer *time.Timer
 var pendingRequests map[string]PendingRequest
 
@@ -195,9 +197,9 @@ func heartbeat(c *websocket.Conn) {
 		heartbeatTimer.Stop()
 	}
 
-	heartbeatTimer = time.AfterFunc(31*time.Second, func() {
+	heartbeatTimer = time.AfterFunc(heartbeatTimeout, func() {
+		// this ends the read in listen(), which then reconnects
 		c.Close()
-		action <- RECONNECT
 	})
 }
 

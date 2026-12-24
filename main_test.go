@@ -23,15 +23,26 @@ import (
 // The made-up events reach notification(), so any integration code there runs on them.
 
 const (
-	runClient = "SSAPI_EVENTS_TEST_RUN_CLIENT"
-	apiKey    = "test-key"
-	from      = "2026-01-01T00:00:00.000Z"
-	timeout   = 15 * time.Second
+	runClient           = "SSAPI_EVENTS_TEST_RUN_CLIENT"
+	setHeartbeatTimeout = "SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT"
+	apiKey              = "test-key"
+	from                = "2026-01-01T00:00:00.000Z"
+	timeout             = 15 * time.Second
 )
 
 // The child process is this test binary, started again with runClient set
 func TestMain(m *testing.M) {
 	if os.Getenv(runClient) != "" {
+		if value := os.Getenv(setHeartbeatTimeout); value != "" {
+			duration, err := time.ParseDuration(value)
+
+			if err != nil {
+				panic(err)
+			}
+
+			heartbeatTimeout = duration
+		}
+
 		main()
 		return
 	}
@@ -199,6 +210,21 @@ func TestStoresTheTimestampOnlyAfterTheEventIsHandled(t *testing.T) {
 
 	if !os.IsNotExist(err) {
 		t.Errorf("stored %q while the event was being handled (error: %v)", stored, err)
+	}
+}
+
+func TestReconnectsOnceWhenTheHeartbeatStops(t *testing.T) {
+	c := newClient(t)
+	c.env[setHeartbeatTimeout] = "2s"
+	c.start()
+	c.acceptSubscription()
+	c.acceptSubscription()
+
+	// Shorter than the heartbeat timeout, after which the client is right to connect again
+	select {
+	case <-c.connections:
+		c.fail("The client connected twice after one heartbeat timeout")
+	case <-time.After(time.Second):
 	}
 }
 
