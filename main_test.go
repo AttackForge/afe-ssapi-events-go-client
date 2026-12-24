@@ -189,6 +189,20 @@ func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	c.checkFrom(subscription, timestamp)
 }
 
+func TestReplaysFromTheFirstSubscriptionWhenNoEventWasHandled(t *testing.T) {
+	c := newClient(t)
+	delete(c.env, "FROM")
+	c.start()
+	conn, first := c.acceptSubscription()
+	c.waitForOutput("Subscribed to the following events:")
+	conn.Close()
+
+	_, second := c.acceptSubscription()
+	params, _ := first["params"].(map[string]interface{})
+	started, _ := params["from"].(string)
+	c.checkFrom(second, started)
+}
+
 // Relies on notification() printing the event, which it cannot finish while the output is paused
 func TestStoresTheTimestampOnlyAfterTheEventIsHandled(t *testing.T) {
 	c := newClient(t)
