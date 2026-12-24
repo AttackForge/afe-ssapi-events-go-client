@@ -104,6 +104,9 @@ var replaysStored bool
 // counted for each, because events of two types that both fail take turns
 var failures []Failure
 
+// the events that still waited to be handled when the last one started
+var waiting []Event
+
 // connections in a row that failed, or ended before every subscribe request had an answer
 var failedConnections int
 
@@ -296,6 +299,7 @@ func (c *Connection) run() time.Time {
 			}
 
 			handling = true
+			waiting = queue
 
 			go func() {
 				handled <- handleEvent(event)
@@ -889,6 +893,20 @@ func storeReplays() {
 	replaysStored = true
 }
 
+// The position to store is also before the events that wait, so that a client that stops replays them.
+// The client itself keeps the later one, as it handles them before it subscribes again.
+func (r *Replay) storedFrom(eventType string) time.Time {
+	from := r.from
+
+	for _, event := range waiting {
+		if event.method == eventType && !event.timestamp.IsZero() && !event.timestamp.After(from) && !r.remembers(event.hash) {
+			from = event.timestamp.Add(-time.Millisecond)
+		}
+	}
+
+	return from
+}
+
 func writeReplays() error {
 	var types []string
 
@@ -902,11 +920,12 @@ func writeReplays() error {
 
 	for _, eventType := range types {
 		replay := replays[eventType]
-		fmt.Fprintf(&positions, "%s %s\n", replay.from.Format(timestampFormat), eventType)
+		from := replay.storedFrom(eventType)
+		fmt.Fprintf(&positions, "%s %s\n", from.Format(timestampFormat), eventType)
 
 		// a replay includes these, so a restarted client has to skip them
 		for _, event := range replay.handled {
-			if event.timestamp.After(replay.from) {
+			if event.timestamp.After(from) {
 				fmt.Fprintf(&handled, "%s %s %s\n", event.timestamp.Format(timestampFormat), event.hash, eventType)
 			}
 		}

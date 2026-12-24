@@ -98,8 +98,9 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   and is not replayed when it fails.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position and
   name of each event type, then one with the timestamp, hash and event type of each remembered event later
-  than its position. It is read only when the client starts. A file with only a timestamp, as earlier
-  versions wrote, is valid and applies to every event type. A position later than the present time is
+  than its position. While events wait to be handled, the stored position is also before those of the type, so
+  that they are replayed if the client stops. The file is read only when the client starts. One with only a
+  timestamp, as earlier versions wrote, is valid and applies to every event type. A position later than the present time is
   limited to it, unless the file has a remembered event of the type: the clock of the client is then
   behind. An event type without a valid stored position starts from `FROM`, or else from ten minutes before
   the client started, which is stored once the first subscription is answered. A file that exists but
@@ -115,8 +116,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   until it returns, so network calls in it need a timeout.
 - `gorilla/websocket` allows only one concurrent writer. Only the goroutine of `Connection.run()` writes to
   the connection; writing from another goroutine needs a lock.
-- The replay state (`replays`, `replaysStored`, `failures`) has no lock. The goroutine that handles an event
-  owns it while it runs, and `run()` must not use it until then.
+- The replay state (`replays`, `replaysStored`, `failures`, `waiting`) has no lock. The goroutine that handles
+  an event owns it while it runs, and `run()` must not use it until then.
 - The client verifies the server's certificate. The `InsecureSkipVerify` line in `connect()` and the
   `crypto/tls` import it needs are an opt-in for customers: keep both commented out.
 - `go.mod` declares Go 1.16. Do not use newer language features without raising it.
