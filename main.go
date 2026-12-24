@@ -275,7 +275,7 @@ func (c *Connection) run() time.Time {
 	var queue []Event
 	var closeError error
 	var retryAt time.Time
-	open, handling, failed, full := true, false, false, false
+	open, handling, failed, full, paused := true, false, false, false, false
 
 	wait := func(delay time.Duration) {
 		if at := time.Now().Add(delay); at.After(retryAt) {
@@ -318,6 +318,18 @@ func (c *Connection) run() time.Time {
 		// are handled, and the rest are replayed
 		if len(queue) >= maxQueuedEvents && c.answered {
 			receiving = nil
+			paused = true
+
+			// an answer can be among the messages not read yet
+			for _, subscription := range c.pending {
+				subscription.timeout.Stop()
+			}
+		} else if paused {
+			paused = false
+
+			for _, subscription := range c.pending {
+				subscription.timeout.Reset(subscribeTimeout)
+			}
 		}
 
 		select {

@@ -215,6 +215,29 @@ func TestStopsReadingWhileTooManyEventsWait(t *testing.T) {
 	c.waitForHandled(last)
 }
 
+func TestDoesNotTimeOutARequestWhileTooManyEventsWait(t *testing.T) {
+	c := newClient(t)
+	c.env[setSubscribeTimeout] = "2s"
+	c.store("2026-01-02T03:00:00.000Z " + created + "\n2026-01-03T03:00:00.000Z " + updated + "\n")
+	c.control("block", "a")
+	c.start()
+	conn := c.accept()
+	first, second := c.subscription(conn), c.subscription(conn)
+	c.confirm(conn, first)
+	c.refuse(conn, second, -32000)
+	c.sendEvent(conn, created, "a", "2026-01-02T03:10:00.000Z")
+	c.waitForOutput("started a\n")
+	c.sendEvents(conn, maxQueuedEvents)
+	c.confirm(conn, c.subscription(conn))
+	time.Sleep(2500 * time.Millisecond)
+	c.release("block", "a")
+	c.sendHeartbeat(conn)
+
+	if strings.Contains(c.output.String(), " timed out - reconnecting") {
+		c.fail("The request timed out")
+	}
+}
+
 // The client cannot stop reading then, because the answer comes after the events
 func TestReconnectsWhenTooManyEventsWaitForAnAnswer(t *testing.T) {
 	c := newClient(t)
