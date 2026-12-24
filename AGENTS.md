@@ -59,7 +59,7 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   or `-32001` is sent again on the same connection, after 1 second and then twice as long after each
   further refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and
   reconnects, with the same waits. Any other error means that the request itself is wrong, so the client
-  exits. It handles no event before every request is answered or the connection has ended.
+  exits, once it has handled the events it received. It handles no event before every request is answered or the connection has ended.
 - **Order of the requests:** the server sends the replay of the first request by itself, then those of the
   others merged in the order of their timestamps, so events keep their order within a type but not always
   between types with different positions. The type of an event that failed twice gets a request of its own
