@@ -291,6 +291,44 @@ func TestSubscribesAgainAtAnInterval(t *testing.T) {
 	c.sendHeartbeat(conn)
 }
 
+// The server can send an event just before it reads the request to subscribe again.
+// Relies on notification() printing the event.
+func TestRemembersHandledEventsUntilItIsSubscribedAgain(t *testing.T) {
+	c := newClient(t)
+	c.env[setResubscribe] = "1s"
+	c.start()
+	conn, _ := c.acceptPositions()
+
+	send := func(name string, timestamp string) {
+		c.send(conn, message{"method": created, "params": message{"timestamp": timestamp, "name": name}})
+	}
+
+	send("first", "2026-01-02T03:00:00.000Z")
+	time.Sleep(1100 * time.Millisecond)
+	c.sendHeartbeat(conn)
+	requests := []message{c.receive(conn), c.receive(conn)}
+
+	send("live", "2026-01-02T04:00:00.000Z")
+
+	for _, request := range requests {
+		c.send(conn, message{"id": request["id"], "result": []string{}})
+	}
+
+	// The replay
+	send("first", "2026-01-02T03:00:00.000Z")
+	send("live", "2026-01-02T04:00:00.000Z")
+	send("last", "2026-01-02T04:01:00.000Z")
+	c.waitForHandled(conn)
+
+	for _, name := range []string{"first", "live", "last"} {
+		if count := strings.Count(c.output.String(), `"name": "`+name+`"`); count != 1 {
+			t.Errorf("the %s event was handled %d times, want 1", name, count)
+		}
+	}
+
+	c.waitForStored("2026-01-02T03:51:00.000Z " + created)
+}
+
 func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	c := newClient(t)
 	c.start()
