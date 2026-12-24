@@ -224,15 +224,15 @@ func TestReplaysEachEventTypeFromItsOwnPosition(t *testing.T) {
 	conn.Close()
 
 	conn, positions := c.acceptPositions()
-	c.checkPositions(positions, "2026-01-02T03:04:05.678Z", "2026-01-03T03:04:05.678Z")
+	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", "2026-01-03T02:54:05.678Z")
 
 	c.sendEvent(conn, updated, "2026-01-04T03:04:05.678Z")
-	c.waitForStored("2026-01-04T03:04:05.678Z " + updated)
+	c.waitForStored("2026-01-04T02:54:05.678Z " + updated)
 	c.stop()
 	c.start()
 
 	_, positions = c.acceptPositions()
-	c.checkPositions(positions, "2026-01-02T03:04:05.678Z", "2026-01-04T03:04:05.678Z")
+	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", "2026-01-04T02:54:05.678Z")
 }
 
 func TestSubscribesAgainAtAnInterval(t *testing.T) {
@@ -249,7 +249,7 @@ func TestSubscribesAgainAtAnInterval(t *testing.T) {
 	c.sendHeartbeat(conn)
 	first, second := c.receive(conn), c.receive(conn)
 	c.checkFrom(first, from)
-	c.checkFrom(second, "2026-01-03T03:04:05.678Z")
+	c.checkFrom(second, "2026-01-03T02:54:05.678Z")
 
 	// The client was already subscribed, so it goes on when this fails
 	id := second["id"].(string)
@@ -264,12 +264,116 @@ func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	c.start()
 	conn, _ := c.acceptSubscription()
 
-	timestamp := "2026-01-02T03:04:05.678Z"
-	c.sendEvent(conn, created, timestamp)
+	c.sendEvent(conn, created, "2026-01-02T03:04:05.678Z")
 	conn.Close()
 
 	_, positions := c.acceptPositions()
-	c.checkPositions(positions, timestamp, from)
+	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", from)
+}
+
+// Relies on notification() printing the event
+func TestHandlesEventsPublishedLateAndSkipsThoseHandledBefore(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptPositions()
+
+	send := func(name string, timestamp string) {
+		c.send(conn, message{"method": created, "params": message{"timestamp": timestamp, "name": name}})
+	}
+	sendAll := func() {
+		send("late", "2026-01-02T03:00:00.000Z")
+		send("equal", "2026-01-02T03:04:05.678Z")
+		send("first", "2026-01-02T03:04:05.678Z")
+	}
+
+	send("first", "2026-01-02T03:04:05.678Z")
+	conn.Close()
+
+	conn, positions := c.acceptPositions()
+	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", from)
+	sendAll()
+	c.sendHeartbeat(conn)
+	before := c.output.String()
+	c.stop()
+	c.output.reset()
+	c.start()
+
+	conn, positions = c.acceptPositions()
+	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", from)
+	sendAll()
+	send("last", "2026-01-02T03:05:00.000Z")
+	c.waitForOutput(`"name": "last"`)
+	after := c.output.String()
+
+	for _, name := range []string{"first", "late", "equal"} {
+		text := `"name": "` + name + `"`
+
+		if count := strings.Count(before, text); count != 1 {
+			t.Errorf("the %s event was handled %d times, want 1", name, count)
+		}
+
+		if strings.Contains(after, text) {
+			t.Errorf("the %s event was handled again after a restart", name)
+		}
+	}
+}
+
+func TestForgetsHandledEventsThatAReplayDoesNotInclude(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, "2026-01-02T03:00:00.000Z")
+	c.sendEvent(conn, updated, "2026-01-02T03:00:00.000Z")
+	c.sendEvent(conn, created, "2026-01-02T03:10:00.000Z")
+	c.sendHeartbeat(conn)
+
+	stored := c.stored()
+
+	for text, want := range map[string]int{
+		"2026-01-02T03:00:00.000Z " + created + "\n": 1,
+		"2026-01-02T02:50:00.000Z " + updated + "\n": 1,
+		// The handled events
+		"2026-01-02T03:00:00.000Z": 2,
+		"2026-01-02T03:10:00.000Z": 1,
+		"\n":                       4,
+	} {
+		if count := strings.Count(stored, text); count != want {
+			t.Errorf("%q is stored %d times, want %d: %q", text, count, want, stored)
+		}
+	}
+}
+
+// The clock of the client can be ahead of the server when it first subscribes
+func TestReplaysAnEventThatIsNotLaterThanThePosition(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, from)
+	conn.Close()
+
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, "2025-12-31T23:59:59.999Z", from)
+}
+
+// Relies on notification() printing the event
+func TestHandlesEveryEventWithoutAValidTimestamp(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn, _ := c.acceptPositions()
+
+	for _, timestamp := range []interface{}{"invalid", "invalid", nil, nil} {
+		c.send(conn, message{"method": created, "params": message{"timestamp": timestamp}})
+	}
+
+	c.sendHeartbeat(conn)
+	conn.Close()
+
+	if count := strings.Count(c.output.String(), "method: "+created); count != 4 {
+		t.Errorf("handled %d events, want 4", count)
+	}
+
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, from, from)
 }
 
 func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
@@ -293,12 +397,12 @@ func TestKeepsTheStoredPositionsWhenTheNewOnesCannotBeWritten(t *testing.T) {
 	c := newClient(t)
 	c.diskFull = true
 	before := "2026-01-02T03:04:05.678Z"
-	after := "2026-01-03T03:04:05.678Z"
+	after := "2026-01-03T02:54:05.678Z"
 	c.store(before + " " + created + "\n" + before + " " + updated + "\n")
 
 	c.start()
 	conn, _ := c.acceptPositions()
-	c.sendEvent(conn, created, after)
+	c.sendEvent(conn, created, "2026-01-03T03:04:05.678Z")
 	c.waitForOutput("write .replay_timestamp: ")
 	conn.Close()
 
@@ -317,7 +421,7 @@ func TestStoresThePositionsThroughASymbolicLink(t *testing.T) {
 	c := newClient(t)
 	target := filepath.Join(t.TempDir(), "position")
 	before := "2026-01-02T03:04:05.678Z"
-	after := "2026-01-03T03:04:05.678Z"
+	after := "2026-01-03T02:54:05.678Z"
 
 	if err := os.WriteFile(target, []byte(before), 0600); err != nil {
 		t.Fatal(err)
@@ -329,7 +433,7 @@ func TestStoresThePositionsThroughASymbolicLink(t *testing.T) {
 
 	c.start()
 	conn, _ := c.acceptPositions()
-	c.sendEvent(conn, created, after)
+	c.sendEvent(conn, created, "2026-01-03T03:04:05.678Z")
 	conn.Close()
 
 	_, positions := c.acceptPositions()
@@ -343,8 +447,8 @@ func TestStoresThePositionsThroughASymbolicLink(t *testing.T) {
 
 	want := before + " " + updated + "\n" + after + " " + created + "\n"
 
-	if string(stored) != want {
-		t.Errorf("stored %q in the target of the link, want %q", stored, want)
+	if !strings.HasPrefix(string(stored), want) {
+		t.Errorf("stored %q in the target of the link, want it to start with %q", stored, want)
 	}
 }
 
@@ -437,6 +541,13 @@ func (o *output) String() string {
 	defer o.mutex.Unlock()
 
 	return o.buffer.String()
+}
+
+func (o *output) reset() {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+
+	o.buffer.Reset()
 }
 
 type client struct {
@@ -668,6 +779,18 @@ func (c *client) store(content string) {
 	if err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(content), 0600); err != nil {
 		c.t.Fatal(err)
 	}
+}
+
+func (c *client) stored() string {
+	c.t.Helper()
+
+	content, err := os.ReadFile(filepath.Join(c.directory, ".replay_timestamp"))
+
+	if err != nil {
+		c.t.Fatal(err)
+	}
+
+	return string(content)
 }
 
 func (c *client) waitForStored(text string) {
