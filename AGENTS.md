@@ -66,7 +66,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `notification()`. The README tells
   customers to look for them.
 - `notification()` runs on the goroutine that reads the socket. Slow work in it blocks heartbeat
-  replies, and a panic in it ends the process.
+  replies, and a panic in it ends the process. The client reconnects only after it returns, so network
+  calls in it need a timeout.
 - `gorilla/websocket` allows only one concurrent writer. After `subscribe()`, only `listen()` writes
   to the connection; writing from another goroutine needs a lock.
 - The client verifies the server's certificate. The `InsecureSkipVerify` line in `connect()` and the
