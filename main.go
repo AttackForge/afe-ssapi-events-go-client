@@ -105,6 +105,8 @@ var replaysStored bool
 var failures []Failure
 
 // the events that still waited to be handled when the last one started
+// one that arrives later is not in the stored position until the next event starts: a client that is killed
+// before then can lose it when it was published very late, as it would had the event arrived after that
 var waiting []Event
 
 // connections in a row that failed, or ended before every subscribe request had an answer
