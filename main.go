@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,6 +47,19 @@ var heartbeatTimeout = 31 * time.Second
 var heartbeatTimer *time.Timer
 var pendingRequests map[string]PendingRequest
 
+// subscribing again restores event types that the server stopped sending while access to them was lost
+var resubscribeInterval = time.Hour
+var subscribedAt time.Time
+
+// where the replay of each event type starts on the next subscribe
+// one position for all types would lose events of a type that the server stops sending for a time
+var replayPositions map[string]time.Time
+
+// whether .replay_timestamp holds the position of every event type
+var replayPositionsStored bool
+
+const timestampFormat = "2006-01-02T15:04:05.000Z"
+
 func notification(method string, params map[string]interface{}) {
 	fmt.Println("method:", method)
 	fmt.Println("params:")
@@ -82,6 +96,12 @@ func connect() {
 		return
 	}
 
+	if len(eventTypes()) == 0 {
+		fmt.Println("Environment variable EVENTS has no event types")
+		action <- EXIT
+		return
+	}
+
 	apiKey, found := os.LookupEnv("X_SSAPI_KEY")
 
 	if !found {
@@ -94,6 +114,12 @@ func connect() {
 
 	if !found {
 		port = "443"
+	}
+
+	// the stored copy is read only when the client starts
+	if replayPositions == nil && !loadReplayPositions() {
+		action <- EXIT
+		return
 	}
 
 	url := fmt.Sprintf("wss://%s:%s/api/ss/events", hostname, port)
@@ -121,7 +147,7 @@ func connect() {
 	}
 
 	heartbeat(c)
-	subscribe(c)
+	subscribe(c, true)
 
 	go listen(c)
 }
@@ -156,10 +182,12 @@ func listen(c *websocket.Conn) {
 				notification(method.(string), params)
 
 				// store this last, so that the event is replayed if the client stops while handling it
-				timestamp, timestamp_ok := params["timestamp"]
+				timestamp, _ := params["timestamp"].(string)
+				position, position_ok := parseTimestamp(timestamp)
 
-				if timestamp_ok {
-					storeReplayTimestamp(timestamp.(string))
+				if position_ok {
+					replayPositions[method.(string)] = position
+					storeReplayPositions()
 				}
 			} else if method_ok && id_ok {
 				if method == "heartbeat" {
@@ -170,6 +198,11 @@ func listen(c *websocket.Conn) {
 					})
 
 					heartbeat(c)
+
+					// done here, and not by a timer, because only this goroutine can write to the connection
+					if time.Since(subscribedAt) >= resubscribeInterval {
+						subscribe(c, false)
+					}
 				}
 			} else if result_ok && id_ok {
 				pendingRequest, ok := pendingRequests[id.(string)]
@@ -213,54 +246,126 @@ func heartbeat(c *websocket.Conn) {
 	})
 }
 
-func loadReplayTimestamp() string {
-	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+func eventTypes() []string {
+	var types []string
 
-	f, err := os.Open(".replay_timestamp")
+	for _, eventType := range strings.Split(os.Getenv("EVENTS"), ",") {
+		eventType = strings.TrimSpace(eventType)
 
-	if err != nil {
-		from, ok := os.LookupEnv("FROM")
+		if eventType != "" {
+			types = append(types, eventType)
+		}
+	}
 
-		if ok {
-			fmt.Println("Loaded replay timestamp from environment:", from)
-			timestamp = from
+	return types
+}
+
+// Accepts every form of a timestamp that the server does
+func parseTimestamp(value string) (time.Time, bool) {
+	value = strings.ToUpper(strings.Replace(strings.TrimSpace(value), " ", "T", 1))
+
+	for _, zone := range []string{"Z07:00", "Z0700", "Z07"} {
+		timestamp, err := time.Parse("2006-01-02T15:04:05"+zone, value)
+
+		if err == nil {
+			return timestamp.UTC(), true
+		}
+	}
+
+	return time.Time{}, false
+}
+
+// Returns false when the client cannot start, because FROM is needed but is not valid
+func loadReplayPositions() bool {
+	positions := make(map[string]time.Time)
+	data, err := os.ReadFile(".replay_timestamp")
+
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Println(err)
+	}
+
+	content := strings.TrimSpace(string(data))
+	shared, shared_ok := parseTimestamp(content)
+
+	if shared_ok {
+		// earlier versions stored one timestamp for all event types
+		for _, eventType := range eventTypes() {
+			positions[eventType] = shared
 		}
 	} else {
-		defer f.Close()
+		for _, line := range strings.Split(content, "\n") {
+			fields := strings.Fields(line)
 
-		data := make([]byte, 24)
+			if len(fields) == 2 {
+				position, ok := parseTimestamp(fields[0])
 
-		n, err := f.Read(data)
-
-		if err != nil {
-			fmt.Println(err)
-		} else {
-			if n == 24 {
-				timestamp = string(data)
-				fmt.Println("Loaded replay timestamp from storage:", timestamp)
-			} else {
-				fmt.Println("Invalid timestamp stored in \".replay_timestamp\"")
+				if ok {
+					positions[fields[1]] = position
+				}
 			}
 		}
 	}
 
-	return timestamp
+	if len(positions) == 0 && content != "" {
+		fmt.Println("Invalid timestamp stored in \".replay_timestamp\"")
+	}
+
+	for eventType, position := range positions {
+		fmt.Println("Loaded replay timestamp from storage:", position.Format(timestampFormat), eventType)
+	}
+
+	start := time.Now().UTC()
+	replayPositionsStored = true
+
+	for _, eventType := range eventTypes() {
+		if _, ok := positions[eventType]; ok {
+			continue
+		}
+
+		if from := os.Getenv("FROM"); from != "" {
+			var ok bool
+			start, ok = parseTimestamp(from)
+
+			if !ok {
+				fmt.Println("Environment variable FROM is not a valid timestamp:", from)
+				return false
+			}
+
+			fmt.Println("Loaded replay timestamp from environment:", from, eventType)
+		}
+
+		positions[eventType] = start
+		replayPositionsStored = false
+	}
+
+	replayPositions = positions
+
+	return true
 }
 
 // Without this, a restart before the first event is handled skips the events sent in between.
 // When FROM is set, a restart uses it again, so there is nothing to store.
-func storeFirstReplayTimestamp(timestamp string) {
-	_, from_ok := os.LookupEnv("FROM")
-	_, err := os.Stat(".replay_timestamp")
-
-	if !from_ok && os.IsNotExist(err) {
-		storeReplayTimestamp(timestamp)
+func storeFirstReplayPositions() {
+	if !replayPositionsStored && os.Getenv("FROM") == "" {
+		storeReplayPositions()
 	}
 }
 
-// The new timestamp is written over the last one, without emptying the file first,
+// The file has a line with the replay position and name of each event type.
+// The new content is written over the last one, without emptying the file first,
 // so that the last one is kept if the client stops or the write fails
-func storeReplayTimestamp(timestamp string) {
+func storeReplayPositions() {
+	replayPositionsStored = false
+
+	var lines []string
+
+	for eventType, position := range replayPositions {
+		lines = append(lines, position.Format(timestampFormat)+" "+eventType+"\n")
+	}
+
+	sort.Strings(lines)
+	content := strings.Join(lines, "")
+
 	f, err := os.OpenFile(".replay_timestamp", os.O_WRONLY|os.O_CREATE, 0666)
 
 	if err != nil {
@@ -270,29 +375,53 @@ func storeReplayTimestamp(timestamp string) {
 
 	defer f.Close()
 
-	_, err = f.WriteString(timestamp)
+	_, err = f.WriteString(content)
 
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 
-	// remove what is left of a longer value
-	err = f.Truncate(int64(len(timestamp)))
+	// remove what is left of longer content
+	err = f.Truncate(int64(len(content)))
 
 	if err != nil {
 		fmt.Println(err)
+		return
+	}
+
+	replayPositionsStored = true
+}
+
+// Sends one request for each replay position, with every event type that has it.
+// A failure to subscribe again leaves the subscriptions as they were, so the client goes on without exiting.
+func subscribe(c *websocket.Conn, exitOnFailure bool) {
+	subscribedAt = time.Now()
+
+	var positions []string
+	typesByPosition := make(map[string][]string)
+
+	for _, eventType := range eventTypes() {
+		position := replayPositions[eventType].Format(timestampFormat)
+
+		if typesByPosition[position] == nil {
+			positions = append(positions, position)
+		}
+
+		typesByPosition[position] = append(typesByPosition[position], eventType)
+	}
+
+	for _, position := range positions {
+		sendSubscription(c, typesByPosition[position], position, exitOnFailure)
 	}
 }
 
-func subscribe(c *websocket.Conn) {
-	events := strings.Split(os.Getenv("EVENTS"), ",")
+func sendSubscription(c *websocket.Conn, events []string, from string, exitOnFailure bool) {
+	outcome := "trying again later"
 
-	for i := range events {
-		events[i] = strings.Trim(events[i], " ")
+	if exitOnFailure {
+		outcome = "exiting"
 	}
-
-	from := loadReplayTimestamp()
 
 	request := JsonRpcRequest{
 		JsonRPC: "2.0",
@@ -311,20 +440,24 @@ func subscribe(c *websocket.Conn) {
 		request: request,
 		success: func(result interface{}, id string) {
 			delete(pendingRequests, request.ID)
-			storeFirstReplayTimestamp(from)
+			storeFirstReplayPositions()
 			fmt.Println("Subscribed to the following events:", result)
 		},
 		failure: func(error interface{}, id string) {
 			delete(pendingRequests, request.ID)
-			fmt.Printf("Subscription request %s failed - exiting\n", request.ID)
+			fmt.Printf("Subscription request %s failed - %s\n", request.ID, outcome)
 
-			action <- EXIT
+			if exitOnFailure {
+				action <- EXIT
+			}
 		},
 		timeout: time.AfterFunc(5*time.Second, func() {
 			// this runs on its own goroutine, so it must not change pendingRequests
-			fmt.Printf("Subscription request %s timed out - exiting\n", request.ID)
+			fmt.Printf("Subscription request %s timed out - %s\n", request.ID, outcome)
 
-			action <- EXIT
+			if exitOnFailure {
+				action <- EXIT
+			}
 		}),
 	}
 

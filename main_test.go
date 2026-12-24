@@ -25,29 +25,37 @@ import (
 const (
 	runClient           = "SSAPI_EVENTS_TEST_RUN_CLIENT"
 	setHeartbeatTimeout = "SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT"
+	setResubscribe      = "SSAPI_EVENTS_TEST_RESUBSCRIBE_INTERVAL"
 	apiKey              = "test-key"
 	from                = "2026-01-01T00:00:00.000Z"
+	created             = "vulnerability-created"
+	updated             = "vulnerability-updated"
 	timeout             = 15 * time.Second
 )
 
 // The child process is this test binary, started again with runClient set
 func TestMain(m *testing.M) {
 	if os.Getenv(runClient) != "" {
-		if value := os.Getenv(setHeartbeatTimeout); value != "" {
-			duration, err := time.ParseDuration(value)
-
-			if err != nil {
-				panic(err)
-			}
-
-			heartbeatTimeout = duration
-		}
+		setDuration(&heartbeatTimeout, setHeartbeatTimeout)
+		setDuration(&resubscribeInterval, setResubscribe)
 
 		main()
 		return
 	}
 
 	os.Exit(m.Run())
+}
+
+func setDuration(duration *time.Duration, name string) {
+	if value := os.Getenv(name); value != "" {
+		parsed, err := time.ParseDuration(value)
+
+		if err != nil {
+			panic(err)
+		}
+
+		*duration = parsed
+	}
 }
 
 func TestExitsWhenARequiredVariableIsMissing(t *testing.T) {
@@ -61,6 +69,24 @@ func TestExitsWhenARequiredVariableIsMissing(t *testing.T) {
 
 			c.waitForExit()
 			c.waitForOutput("Environment variable " + name + " is undefined")
+		})
+	}
+}
+
+func TestExitsWhenASettingIsNotValid(t *testing.T) {
+	for name, test := range map[string]struct{ value, output string }{
+		"EVENTS": {" , ", "Environment variable EVENTS has no event types"},
+		"FROM":   {"yesterday", "Environment variable FROM is not a valid timestamp: yesterday"},
+	} {
+		name, test := name, test
+
+		t.Run(name, func(t *testing.T) {
+			c := newClient(t)
+			c.env[name] = test.value
+			c.start()
+
+			c.waitForExit()
+			c.waitForOutput(test.output)
 		})
 	}
 }
@@ -161,19 +187,76 @@ func TestDeliversAnEventToNotification(t *testing.T) {
 	c.waitForOutput(string(want))
 }
 
-func TestReplaysFromTheStoredTimestamp(t *testing.T) {
-	c := newClient(t)
-	timestamp := "2026-01-02T03:04:05.678Z"
-
-	err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(timestamp), 0600)
-
-	if err != nil {
-		t.Fatal(err)
+// Earlier versions stored one timestamp, for all event types
+func TestReplaysFromAStoredTimestampWithoutAnEventType(t *testing.T) {
+	for _, stored := range []string{"2026-01-02T03:04:05.678Z", "2026-01-02 03:04:05.678Z\n"} {
+		c := newClient(t)
+		c.store(stored)
+		c.start()
+		_, positions := c.acceptPositions()
+		c.checkPositions(positions, "2026-01-02T03:04:05.678Z", "2026-01-02T03:04:05.678Z")
 	}
+}
 
+func TestReplaysFromFROMWithoutAValidStoredPosition(t *testing.T) {
+	position := "2026-01-02T03:04:05.678Z"
+
+	for stored, want := range map[string]string{
+		position + " " + created + "\n": position,
+		"not a timestamp":               "2026-01-01T00:00:00.000Z",
+	} {
+		c := newClient(t)
+		c.env["FROM"] = "2026-01-01 02:00:00+0200"
+		c.store(stored)
+		c.start()
+		_, positions := c.acceptPositions()
+		c.checkPositions(positions, want, "2026-01-01T00:00:00.000Z")
+	}
+}
+
+func TestReplaysEachEventTypeFromItsOwnPosition(t *testing.T) {
+	c := newClient(t)
 	c.start()
-	_, subscription := c.acceptSubscription()
-	c.checkFrom(subscription, timestamp)
+	conn, _ := c.acceptPositions()
+
+	c.sendEvent(conn, created, "2026-01-02T03:04:05.678Z")
+	c.sendEvent(conn, updated, "2026-01-03T03:04:05.678Z")
+	conn.Close()
+
+	conn, positions := c.acceptPositions()
+	c.checkPositions(positions, "2026-01-02T03:04:05.678Z", "2026-01-03T03:04:05.678Z")
+
+	c.sendEvent(conn, updated, "2026-01-04T03:04:05.678Z")
+	c.waitForStored("2026-01-04T03:04:05.678Z " + updated)
+	c.stop()
+	c.start()
+
+	_, positions = c.acceptPositions()
+	c.checkPositions(positions, "2026-01-02T03:04:05.678Z", "2026-01-04T03:04:05.678Z")
+}
+
+func TestSubscribesAgainAtAnInterval(t *testing.T) {
+	c := newClient(t)
+	c.env[setResubscribe] = "1s"
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, updated, "2026-01-03T03:04:05.678Z")
+
+	// Not yet
+	c.sendHeartbeat(conn)
+	time.Sleep(1100 * time.Millisecond)
+
+	c.sendHeartbeat(conn)
+	first, second := c.receive(conn), c.receive(conn)
+	c.checkFrom(first, from)
+	c.checkFrom(second, "2026-01-03T03:04:05.678Z")
+
+	// The client was already subscribed, so it goes on when this fails
+	id := second["id"].(string)
+	c.send(conn, message{"id": first["id"], "result": []string{created}})
+	c.send(conn, message{"id": id, "error": message{"code": -32603, "message": "Internal error"}})
+	c.waitForOutput("Subscription request " + id + " failed - trying again later")
+	c.sendHeartbeat(conn)
 }
 
 func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
@@ -182,11 +265,11 @@ func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	conn, _ := c.acceptSubscription()
 
 	timestamp := "2026-01-02T03:04:05.678Z"
-	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": timestamp}})
+	c.sendEvent(conn, created, timestamp)
 	conn.Close()
 
-	_, subscription := c.acceptSubscription()
-	c.checkFrom(subscription, timestamp)
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, timestamp, from)
 }
 
 func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
@@ -206,36 +289,37 @@ func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
 	}
 }
 
-func TestKeepsTheStoredTimestampWhenTheNewOneCannotBeWritten(t *testing.T) {
+func TestKeepsTheStoredPositionsWhenTheNewOnesCannotBeWritten(t *testing.T) {
 	c := newClient(t)
 	c.diskFull = true
 	before := "2026-01-02T03:04:05.678Z"
-
-	err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(before), 0600)
-
-	if err != nil {
-		t.Fatal(err)
-	}
+	after := "2026-01-03T03:04:05.678Z"
+	c.store(before + " " + created + "\n" + before + " " + updated + "\n")
 
 	c.start()
-	conn, _ := c.acceptSubscription()
-	c.send(conn, message{"method": "vulnerability-created", "params": message{
-		"timestamp": "2026-01-03T03:04:05.678Z",
-	}})
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, after)
 	c.waitForOutput("write .replay_timestamp: ")
 	conn.Close()
 
-	_, subscription := c.acceptSubscription()
-	c.checkFrom(subscription, before)
+	// The client still has the position itself, until it stops
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, after, before)
+
+	c.stop()
+	c.start()
+	_, positions = c.acceptPositions()
+	c.checkPositions(positions, before, before)
 }
 
 // The file can be a link to a volume, or mounted on its own, so it must not be replaced by another
-func TestStoresTheTimestampThroughASymbolicLink(t *testing.T) {
+func TestStoresThePositionsThroughASymbolicLink(t *testing.T) {
 	c := newClient(t)
 	target := filepath.Join(t.TempDir(), "position")
-	timestamp := "2026-01-03T03:04:05.678Z"
+	before := "2026-01-02T03:04:05.678Z"
+	after := "2026-01-03T03:04:05.678Z"
 
-	if err := os.WriteFile(target, []byte("2026-01-02T03:04:05.678Z"), 0600); err != nil {
+	if err := os.WriteFile(target, []byte(before), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -244,12 +328,12 @@ func TestStoresTheTimestampThroughASymbolicLink(t *testing.T) {
 	}
 
 	c.start()
-	conn, _ := c.acceptSubscription()
-	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": timestamp}})
+	conn, _ := c.acceptPositions()
+	c.sendEvent(conn, created, after)
 	conn.Close()
 
-	_, subscription := c.acceptSubscription()
-	c.checkFrom(subscription, timestamp)
+	_, positions := c.acceptPositions()
+	c.checkPositions(positions, after, before)
 
 	stored, err := os.ReadFile(target)
 
@@ -257,8 +341,10 @@ func TestStoresTheTimestampThroughASymbolicLink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if string(stored) != timestamp {
-		t.Errorf("stored %q in the target of the link, want %q", stored, timestamp)
+	want := before + " " + updated + "\n" + after + " " + created + "\n"
+
+	if string(stored) != want {
+		t.Errorf("stored %q in the target of the link, want %q", stored, want)
 	}
 }
 
@@ -363,6 +449,8 @@ type client struct {
 	output    output
 	exited    chan struct{}
 	exitError error
+	// Ends the client, which can then be started again
+	stop func()
 }
 
 // Starts the mock server, and prepares a client that connects to it
@@ -372,7 +460,6 @@ func newClient(t *testing.T) *client {
 		// The client stores .replay_timestamp in its working directory
 		directory:   t.TempDir(),
 		connections: make(chan connection, 10),
-		exited:      make(chan struct{}),
 	}
 
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -441,16 +528,20 @@ func (c *client) start() {
 		c.t.Fatal(err)
 	}
 
+	exited := make(chan struct{})
+	c.exited = exited
+
 	go func() {
 		c.exitError = cmd.Wait()
-		close(c.exited)
+		close(exited)
 	}()
 
 	// Runs before the server stops and the directory is removed, which the client still uses
-	c.t.Cleanup(func() {
+	c.stop = func() {
 		cmd.Process.Kill()
-		<-c.exited
-	})
+		<-exited
+	}
+	c.t.Cleanup(c.stop)
 }
 
 func (c *client) fail(reason string) {
@@ -520,6 +611,79 @@ func (c *client) acceptSubscription() (connection, message) {
 	c.send(conn, message{"id": subscription["id"], "result": params["events"]})
 
 	return conn, subscription
+}
+
+// Waits for the client to connect and subscribe to every event type, in one or more requests.
+// Returns where the replay of each event type starts.
+func (c *client) acceptPositions() (connection, map[string]string) {
+	c.t.Helper()
+
+	conn := c.accept()
+	positions := make(map[string]string)
+
+	for len(positions) < 2 {
+		subscription := c.receive(conn)
+		params, _ := subscription["params"].(map[string]interface{})
+		events, _ := params["events"].([]interface{})
+		start, _ := params["from"].(string)
+
+		for _, event := range events {
+			positions[event.(string)] = start
+		}
+
+		c.send(conn, message{"id": subscription["id"], "result": events})
+	}
+
+	return conn, positions
+}
+
+func (c *client) checkPositions(positions map[string]string, wantCreated string, wantUpdated string) {
+	c.t.Helper()
+
+	want := map[string]string{created: wantCreated, updated: wantUpdated}
+
+	if !reflect.DeepEqual(positions, want) {
+		c.t.Errorf("replay positions = %v, want %v", positions, want)
+	}
+}
+
+func (c *client) sendEvent(conn connection, method string, timestamp string) {
+	c.t.Helper()
+	c.send(conn, message{"method": method, "params": message{"timestamp": timestamp}})
+}
+
+// Sends a heartbeat, and checks that the reply is the next message from the client
+func (c *client) sendHeartbeat(conn connection) {
+	c.t.Helper()
+	c.send(conn, message{"method": "heartbeat", "id": "heartbeat"})
+
+	if reply := c.receive(conn); reply["id"] != "heartbeat" {
+		c.t.Fatalf("not a reply to the heartbeat: %v", reply)
+	}
+}
+
+func (c *client) store(content string) {
+	c.t.Helper()
+
+	if err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(content), 0600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *client) waitForStored(text string) {
+	c.t.Helper()
+
+	var stored []byte
+
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		stored, _ = os.ReadFile(filepath.Join(c.directory, ".replay_timestamp"))
+
+		if strings.Contains(string(stored), text) {
+			return
+		}
+	}
+
+	c.t.Fatalf("Timed out waiting for %q to be stored, last read %q", text, stored)
 }
 
 func (c *client) receive(conn connection) message {
