@@ -544,6 +544,37 @@ func TestReplaysFromTheFirstSubscriptionWhenNoEventWasHandled(t *testing.T) {
 	c.checkFrom(second, started)
 }
 
+// A restart can then read them again
+func TestKeepsStoredPositionsThatCannotBeRead(t *testing.T) {
+	c := newClient(t)
+	delete(c.env, "FROM")
+	position := "2026-01-02T03:04:05.678Z"
+	content := position + " " + created + "\n" + position + " " + updated + "\n"
+	c.store(content)
+	path := filepath.Join(c.directory, ".replay_timestamp")
+
+	if err := os.Chmod(path, 0200); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("This user can read a file without permission to")
+	}
+
+	c.start()
+	conn, _ := c.acceptPositions()
+	c.waitForOutput("Subscribed to the following events:")
+	c.sendHeartbeat(conn)
+
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if stored := c.stored(); stored != content {
+		t.Errorf("stored %q, want %q", stored, content)
+	}
+}
+
 // Relies on notification() printing the event, which it cannot finish while the output is paused
 func TestStoresTheTimestampOnlyAfterTheEventIsHandled(t *testing.T) {
 	c := newClient(t)

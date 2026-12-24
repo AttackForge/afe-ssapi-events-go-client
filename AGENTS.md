@@ -80,9 +80,10 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   name of each event type, then one with the timestamp, hash and event type of each remembered event. It is
   read only when the client starts. A file with only a timestamp, as earlier versions wrote, is valid and
   applies to every event type. An event type without a valid stored position starts from `FROM`, or else
-  from the time the client started, which is stored once the first subscription succeeds. An event that does
-  not move a position adds its line to the end, as writing the whole file for each of many events would hold
-  up heartbeats. Otherwise new content is written over the last without emptying the file first, so that a
+  from the time the client started, which is stored once the first subscription succeeds. A file that exists
+  but cannot be read is not written then, only once an event is handled. An event that does not move a
+  position adds its line to the end, as writing the whole file for each of many events would hold up
+  heartbeats. Otherwise new content is written over the last without emptying the file first, so that a
   failed write does not lose the last positions. The file is not replaced by a rename, as it can be a
   symbolic link or mounted on its own into a container.
 
