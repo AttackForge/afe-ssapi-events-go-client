@@ -96,23 +96,14 @@ After a restart there can be several of these lines, because event types with di
 subscribed to separately. The client also subscribes again every hour, so that events resume after your
 access to them was removed and then restored.
 
+After a restart there can be several of these lines, because event types with different replay positions
+are subscribed to separately. The client also reconnects every hour, so that events resume after your
+access to them was removed and then restored.
+
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
 
-The client stores its position for each event type in a file named .replay_timestamp, in the directory
-you run it from, and continues from there when it is restarted. The position is about ten minutes before
-the latest event, because events do not always arrive in the order of their timestamps. The client skips the
-events it remembers handling, but your code can still receive one twice, for example when the client stops
-while handling it, when your access to some of its fields changes, or when another event arrives more than
-ten minutes late. After a restart or a reconnect, the
-missed events of one type arrive before those of another, so an update can arrive before the event that
-created the record.
-
-To receive events from an earlier time instead, stop the client, delete that file, and set FROM when you
-start it, for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored for event types with a position in
-the file. An event type that you add to EVENTS later has none, so it starts from FROM, or from the time
-the client starts.
-Keep FROM set until the first event arrives: with FROM set, the file is not created before then.
+## Adding your integration code
 
 You can now work on your integration code to start actioning these events.
 Open main.go with a text editor - the file is located in your client directory.
@@ -121,5 +112,56 @@ Your code will replace the following section within this file:
 	/* ENTER YOUR INTEGRATION CODE HERE */
 	/* method contains the event type e.g. vulnerability-created */
 	/* params contains the event body e.g. JSON object with timestamp & vulnerability details */
-	/* set a timeout on network calls: no more events arrive, and the client cannot reconnect, until this returns */
-	/* handle errors here: an event that crashes the client is sent again each time the client starts */
+	/* set a timeout on network calls: no other event is handled, and the client cannot reconnect, until this returns */
+	/* return an error when the event could not be handled: the client then reconnects and receives it again */
+
+If you have integration code from an earlier version of this client, note that `notification()` now returns
+an `error`. End it with `return nil`.
+
+### How events are handled
+
+  * Events are handled one at a time, in the order they arrive. An event counts as handled when
+  `notification()` returns `nil`.
+  * If it returns an error or panics, the client reconnects and receives that event again. Later events wait
+  until it succeeds. The client waits 1 second before it reconnects, and twice as long after each further
+  failure of that event, up to 1 minute. To skip an event that cannot be handled, return `nil`.
+  * After a reconnect or restart, the missed events of one type can arrive before those of another, so an
+  update can arrive before the event that created the record. Return an error for such an update: from its
+  second failure on, the client asks for the events of another type first each time it reconnects, until the
+  update succeeds. With several event types, that can take a few more failures.
+  * The same event can arrive more than once, for example when the client stops while handling it, or
+  when your access to some of its fields changes before it is replayed. Make sure that your code
+  can handle an event twice.
+  * The client does not limit how long `notification()` can take. Set a timeout on any request your code
+  makes, so that one without a response returns an error instead of blocking the client.
+
+## Missed events
+
+The client keeps a replay position for each event type in a file named `.replay_timestamp`, in the
+directory you run it from. The position is ten minutes before the latest event handled, because events do
+not always arrive in the order of their timestamps. When the client reconnects or restarts, it receives the
+events of each type later than its position, and skips those it remembers handling.
+
+  * An event type without a stored position starts from `FROM`, for example `FROM="2026-01-01T00:00:00.000Z"`,
+  which needs a time zone. Without `FROM`, it starts from ten minutes before the client starts.
+  * Once a position is stored for an event type, `FROM` is ignored for it. To use `FROM` again, stop the
+  client and delete the file. Keep `FROM` set until the first event arrives: with `FROM` set, the file is not
+  created before then.
+  * Keep the file when you move or redeploy the client. In a container, store it on a volume.
+  * Run each copy of the client from its own directory, so that they do not share the file.
+
+## Troubleshooting
+
+  * **"Subscription request ... failed" and "Trying again":** the server refused the subscription because of a
+  temporary error, or because you have no access to any event (code `-32001`). The client keeps trying, and
+  receives events once your access is given or restored, without a restart.
+  * **"The request is wrong":** the server refused the subscription for a reason that trying again does not
+  change. Check the error printed before it, and the values of `EVENTS` and `FROM`.
+  * **"Trying again does not help":** the server refused the connection with status 403, or closed it because
+  your API key or the AttackForge licence is no longer valid. Fix the cause, then start the client again.
+  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is wrong or
+  the server could not read it. The client tries again every 5 minutes.
+  * **"Waiting for notification() to finish before reconnecting":** the connection ended while your code was
+  still handling an event. The client reconnects when your code finishes.
+
+After an error that it cannot recover from, the client exits with code 1. It does not restart itself.
