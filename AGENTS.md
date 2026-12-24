@@ -60,9 +60,10 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   (`2024-01-01T00:00:00.000Z`) is accepted when it is read back; otherwise replay starts from now. It
   is stored after `notification()` returns, so an event is replayed if the client stops while
   handling it. `notification()` can therefore receive the same event more than once. When there is no
-  stored timestamp and no `FROM`, the time of the first subscription is stored once it succeeds. The
-  timestamp is written to `.replay_timestamp.tmp`, which is then renamed over `.replay_timestamp`, so
-  that a write that fails or is cut short does not lose the previous one.
+  stored timestamp and no `FROM`, the time of the first subscription is stored once it succeeds. A
+  new timestamp is written over the last one without emptying the file first, so that a failed write
+  does not lose the last one. The file is not replaced by a rename, as it can be a symbolic link or
+  mounted on its own into a container.
 
 ## Conventions
 
@@ -77,6 +78,6 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   `crypto/tls` import it needs are an opt-in for customers: keep both commented out.
 - `go.mod` declares Go 1.16. Do not use newer language features without raising it.
 - Avoid adding dependencies.
-- `.replay_timestamp`, `.replay_timestamp.tmp` and the built binary are git-ignored. Do not commit
-  them. Deleting `.replay_timestamp` changes where replay starts.
+- `.replay_timestamp` and the built binary are git-ignored. Do not commit them. Deleting
+  `.replay_timestamp` changes where replay starts.
 - When changing configuration or setup steps, update `README.md` too.
