@@ -184,6 +184,49 @@ func TestAnswersAHeartbeatWhileAnEventIsHandled(t *testing.T) {
 	c.checkHandled("a", 0)
 }
 
+func TestStopsReadingWhileTooManyEventsWait(t *testing.T) {
+	c := newClient(t)
+	c.control("block", "a")
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendEvent(conn, created, "a", "2026-01-02T03:10:00.000Z")
+	c.waitForOutput("started a\n")
+	last := c.sendEvents(conn, maxQueuedEvents)
+	c.send(conn, message{"method": "heartbeat", "id": "heartbeat"})
+	replies := make(chan error, 1)
+
+	go func() {
+		var reply message
+		replies <- conn.ReadJSON(&reply)
+	}()
+
+	select {
+	case <-replies:
+		c.fail("The client read more messages")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	c.release("block", "a")
+
+	if err := <-replies; err != nil {
+		c.fail("The client did not read on: " + err.Error())
+	}
+
+	c.waitForHandled(last)
+}
+
+// The client cannot stop reading then, because the answer comes after the events
+func TestReconnectsWhenTooManyEventsWaitForAnAnswer(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	conn := c.accept()
+	c.subscription(conn)
+	last := c.sendEvents(conn, maxQueuedEvents)
+
+	c.subscribed()
+	c.checkHandled(last, 1)
+}
+
 func TestDeliversAnEventToNotification(t *testing.T) {
 	c := newClient(t)
 	c.start()
@@ -1289,6 +1332,21 @@ func (c *client) checkOrder(requests []subscription, want ...string) {
 func (c *client) sendEvent(conn connection, method string, id string, timestamp string) {
 	c.t.Helper()
 	c.send(conn, message{"method": method, "params": message{"id": id, "timestamp": timestamp}})
+}
+
+// Sends a number of different events, and returns the ID of the last
+func (c *client) sendEvents(conn connection, count int) string {
+	c.t.Helper()
+
+	start := time.Date(2026, 1, 2, 4, 0, 0, 0, time.UTC)
+	id := ""
+
+	for i := 0; i < count; i++ {
+		id = fmt.Sprint("event", i)
+		c.sendEvent(conn, created, id, start.Add(time.Duration(i)*time.Millisecond).Format(timestampFormat))
+	}
+
+	return id
 }
 
 func (c *client) waitForHandled(id string) {
