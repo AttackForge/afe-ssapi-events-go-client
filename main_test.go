@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -203,6 +204,55 @@ func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
 	case <-c.exited:
 		c.fail("The client exited after it subscribed again")
 	case <-time.After(5 * time.Second):
+	}
+}
+
+// Writing to the stored file itself would lose the timestamp if the client stopped part-way
+func TestReplacesTheStoredTimestampInOneStep(t *testing.T) {
+	c := newClient(t)
+	before := "2026-01-02T03:04:05.678Z"
+	after := "2026-01-03T03:04:05.678Z"
+	path := filepath.Join(c.directory, ".replay_timestamp")
+
+	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stays open on the original file, which must be left as it was
+	original, err := os.Open(path)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer original.Close()
+
+	c.start()
+	conn, _ := c.acceptSubscription()
+	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": after}})
+	conn.Close()
+
+	_, subscription := c.acceptSubscription()
+	c.checkFrom(subscription, after)
+
+	content, err := io.ReadAll(original)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(content) != before {
+		t.Errorf("the original file was changed to %q", content)
+	}
+
+	entries, err := os.ReadDir(c.directory)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 1 {
+		t.Errorf("the client left other files behind: %v", entries)
 	}
 }
 

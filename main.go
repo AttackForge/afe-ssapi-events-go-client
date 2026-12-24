@@ -258,8 +258,9 @@ func storeFirstReplayTimestamp(timestamp string) {
 	}
 }
 
+// The file is replaced in one step, so that the last timestamp is kept if the client stops or the write fails
 func storeReplayTimestamp(timestamp string) {
-	f, err := os.Create(".replay_timestamp")
+	f, err := os.Create(".replay_timestamp.tmp")
 
 	if err != nil {
 		fmt.Println(err)
@@ -267,10 +268,21 @@ func storeReplayTimestamp(timestamp string) {
 	}
 
 	_, err = f.WriteString(timestamp)
+	closeErr := f.Close()
+
+	if err == nil {
+		err = closeErr
+	}
 
 	if err != nil {
 		fmt.Println(err)
 		return
+	}
+
+	err = os.Rename(".replay_timestamp.tmp", ".replay_timestamp")
+
+	if err != nil {
+		fmt.Println(err)
 	}
 }
 
