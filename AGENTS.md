@@ -22,7 +22,7 @@ there every test that connects to the mock fails.
 
 The tests send made-up events to the real `notification()`, so in a copy with integration code they
 run that code too. The client gets only the environment variables the tests set, not those of the
-shell. The event test relies on `notification()` printing the event.
+shell. The tests that count or check handled events rely on `notification()` printing them.
 
 The heartbeat timeout is tested with a shorter `heartbeatTimeout`, which the child process sets from
 `SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT`, and subscribing again with a shorter `resubscribeInterval` from
@@ -58,16 +58,24 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   seconds without one, the client closes the connection. That ends the read in `listen()`, which
   sends the only `RECONNECT`.
 - **Reconnect:** a failed dial or a dropped connection triggers a new connection after 1 second.
-- **Replay:** each event type has a replay position of its own, which is the `params.timestamp` of its
-  last event and is sent as `from` on the next subscribe. With one for all, the other types would move it
-  on while the server is not sending a type, and what was missed of that type would be lost. A position is
-  stored after `notification()` returns, so an event is replayed if the client stops while handling it.
-  `notification()` can therefore receive the same event more than once. Events keep their order within a
-  type, but not between types with different positions.
+- **Replay:** each event type has a replay position of its own, which is sent as `from` on the next
+  subscribe. With one for all, the other types would move it on while the server is not sending a type, and
+  what was missed of that type would be lost. The server replays only events later than `from`, and can
+  publish an event after another with a later timestamp, so the position is ten minutes before the
+  `params.timestamp` of the latest event. An event that is not later than the position first moves it to
+  1 ms before that event. Events keep their order within a type, but not between types with different
+  positions.
+- **Handled events:** a replay includes events handled before. The client remembers those later than the
+  position of their type, and skips them. It recognises them by a hash of the method and the whole of
+  `params`. After a change of the user's access to fields, a replayed event does not match and is handled
+  again. That is deliberate: matching on the timestamp and record ID instead could drop one of two changes to
+  a record in the same millisecond. An event is remembered after `notification()` returns, so it is replayed
+  if the client stops while handling it. `notification()` can therefore receive the same event more than
+  once. An event without a valid timestamp is always handled, and never replayed because of it.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position
-  and name of each event type. It is read only when the client starts. A file with only a timestamp, as
-  earlier versions wrote, is valid and applies to every event type. An event type without a valid stored
-  position starts from `FROM`, or else from the time the client started, which is stored once the first
+  and name of each event type, then one with the timestamp, hash and event type of each remembered event. It
+  is read only when the client starts. A file with only a timestamp, as earlier versions wrote, is valid
+  and applies to every event type. An event type without a valid stored position starts from `FROM`, or else from the time the client started, which is stored once the first
   subscription succeeds. New content is written over the last without emptying the file first, so that a
   failed write does not lose the last positions. The file is not replaced by a rename, as it can be a
   symbolic link or mounted on its own into a container.

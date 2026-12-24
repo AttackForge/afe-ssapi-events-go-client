@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	// "crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -55,8 +57,21 @@ var subscribedAt time.Time
 // one position for all types would lose events of a type that the server stops sending for a time
 var replayPositions map[string]time.Time
 
-// whether .replay_timestamp holds the position of every event type
-var replayPositionsStored bool
+// how long before the latest event of a type its replay starts, because an event with an earlier
+// timestamp can be published after it
+const replayOverlap = 10 * time.Minute
+
+type HandledEvent struct {
+	eventType string
+	timestamp time.Time
+}
+
+// the events handled that are later than the replay position of their type, by hash
+// a replay includes them again, and the client then skips them
+var handledEvents = make(map[string]HandledEvent)
+
+// whether .replay_timestamp holds the replay position of every event type
+var replayStored bool
 
 const timestampFormat = "2006-01-02T15:04:05.000Z"
 
@@ -117,7 +132,7 @@ func connect() {
 	}
 
 	// the stored copy is read only when the client starts
-	if replayPositions == nil && !loadReplayPositions() {
+	if replayPositions == nil && !loadReplay() {
 		action <- EXIT
 		return
 	}
@@ -177,18 +192,7 @@ func listen(c *websocket.Conn) {
 			error, error_ok := payload["error"]
 
 			if method_ok && !id_ok {
-				params := payload["params"].(map[string]interface{})
-
-				notification(method.(string), params)
-
-				// store this last, so that the event is replayed if the client stops while handling it
-				timestamp, _ := params["timestamp"].(string)
-				position, position_ok := parseTimestamp(timestamp)
-
-				if position_ok {
-					replayPositions[method.(string)] = position
-					storeReplayPositions()
-				}
+				handleEvent(method.(string), payload["params"].(map[string]interface{}))
 			} else if method_ok && id_ok {
 				if method == "heartbeat" {
 					c.WriteJSON(JsonRpcResponse{
@@ -231,6 +235,58 @@ func listen(c *websocket.Conn) {
 	}
 
 	action <- RECONNECT
+}
+
+func handleEvent(method string, params map[string]interface{}) {
+	value, _ := params["timestamp"].(string)
+	timestamp, ok := parseTimestamp(value)
+
+	if !ok {
+		// it cannot be replayed, and an equal event can be a new one
+		notification(method, params)
+		return
+	}
+
+	// done before notification(), because the integration code can change params
+	hash := hashEvent(method, params)
+
+	if _, handled := handledEvents[hash]; handled {
+		return
+	}
+
+	// only events later than the position are replayed, so move it to before this one
+	if !timestamp.After(replayPositions[method]) {
+		replayPositions[method] = timestamp.Add(-time.Millisecond)
+		storeReplay()
+	}
+
+	notification(method, params)
+
+	// store this last, so that the event is replayed if the client stops while handling it
+	handledEvents[hash] = HandledEvent{method, timestamp}
+	position := timestamp.Add(-replayOverlap)
+
+	if position.After(replayPositions[method]) {
+		replayPositions[method] = position
+
+		for handledHash, event := range handledEvents {
+			if event.eventType == method && !event.timestamp.After(position) {
+				delete(handledEvents, handledHash)
+			}
+		}
+	}
+
+	storeReplay()
+}
+
+// A replayed event has the same hash, unless the user's access to its fields changed. It is then handled
+// again. Comparing only the timestamp and the record could drop one of two changes in the same millisecond.
+func hashEvent(method string, params map[string]interface{}) string {
+	// the keys are sorted, so their order in the message does not matter
+	data, _ := json.Marshal([]interface{}{method, params})
+	hash := sha256.Sum256(data)
+
+	return base64.RawURLEncoding.EncodeToString(hash[:16])
 }
 
 func heartbeat(c *websocket.Conn) {
@@ -276,7 +332,7 @@ func parseTimestamp(value string) (time.Time, bool) {
 }
 
 // Returns false when the client cannot start, because FROM is needed but is not valid
-func loadReplayPositions() bool {
+func loadReplay() bool {
 	positions := make(map[string]time.Time)
 	data, err := os.ReadFile(".replay_timestamp")
 
@@ -296,12 +352,16 @@ func loadReplayPositions() bool {
 		for _, line := range strings.Split(content, "\n") {
 			fields := strings.Fields(line)
 
-			if len(fields) == 2 {
-				position, ok := parseTimestamp(fields[0])
+			if len(fields) < 2 {
+				continue
+			}
 
-				if ok {
-					positions[fields[1]] = position
-				}
+			timestamp, ok := parseTimestamp(fields[0])
+
+			if ok && len(fields) == 2 {
+				positions[fields[1]] = timestamp
+			} else if ok && len(fields) == 3 {
+				handledEvents[fields[1]] = HandledEvent{fields[2], timestamp}
 			}
 		}
 	}
@@ -315,7 +375,7 @@ func loadReplayPositions() bool {
 	}
 
 	start := time.Now().UTC()
-	replayPositionsStored = true
+	replayStored = true
 
 	for _, eventType := range eventTypes() {
 		if _, ok := positions[eventType]; ok {
@@ -335,7 +395,7 @@ func loadReplayPositions() bool {
 		}
 
 		positions[eventType] = start
-		replayPositionsStored = false
+		replayStored = false
 	}
 
 	replayPositions = positions
@@ -345,17 +405,18 @@ func loadReplayPositions() bool {
 
 // Without this, a restart before the first event is handled skips the events sent in between.
 // When FROM is set, a restart uses it again, so there is nothing to store.
-func storeFirstReplayPositions() {
-	if !replayPositionsStored && os.Getenv("FROM") == "" {
-		storeReplayPositions()
+func storeFirstReplay() {
+	if !replayStored && os.Getenv("FROM") == "" {
+		storeReplay()
 	}
 }
 
-// The file has a line with the replay position and name of each event type.
+// The file has a line with the replay position and name of each event type, and then one with the timestamp,
+// hash and event type of each handled event. The positions go first, as a write that is cut short loses the end.
 // The new content is written over the last one, without emptying the file first,
 // so that the last one is kept if the client stops or the write fails
-func storeReplayPositions() {
-	replayPositionsStored = false
+func storeReplay() {
+	replayStored = false
 
 	var lines []string
 
@@ -364,6 +425,11 @@ func storeReplayPositions() {
 	}
 
 	sort.Strings(lines)
+
+	for hash, event := range handledEvents {
+		lines = append(lines, event.timestamp.Format(timestampFormat)+" "+hash+" "+event.eventType+"\n")
+	}
+
 	content := strings.Join(lines, "")
 
 	f, err := os.OpenFile(".replay_timestamp", os.O_WRONLY|os.O_CREATE, 0666)
@@ -390,7 +456,7 @@ func storeReplayPositions() {
 		return
 	}
 
-	replayPositionsStored = true
+	replayStored = true
 }
 
 // Sends one request for each replay position, with every event type that has it.
@@ -440,7 +506,7 @@ func sendSubscription(c *websocket.Conn, events []string, from string, exitOnFai
 		request: request,
 		success: func(result interface{}, id string) {
 			delete(pendingRequests, request.ID)
-			storeFirstReplayPositions()
+			storeFirstReplay()
 			fmt.Println("Subscribed to the following events:", result)
 		},
 		failure: func(error interface{}, id string) {

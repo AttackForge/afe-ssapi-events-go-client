@@ -100,8 +100,12 @@ Your client is now working and you will see new events output to the terminal as
 pushed from AttackForge.
 
 The client stores its position for each event type in a file named .replay_timestamp, in the directory
-you run it from, and continues from there when it is restarted. The missed events of one type then arrive
-before those of another, so an update can arrive before the event that created the record.
+you run it from, and continues from there when it is restarted. The position is ten minutes before the
+latest event, because events do not always arrive in the order of their timestamps. The client skips the
+events it remembers handling, but your code can still receive one twice, for example when the client stops
+while handling it, or when your access to some of its fields changes. After a restart or a reconnect, the
+missed events of one type arrive before those of another, so an update can arrive before the event that
+created the record.
 
 To receive events from an earlier time instead, stop the client, delete that file, and set FROM when you
 start it, for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored for event types with a position in
