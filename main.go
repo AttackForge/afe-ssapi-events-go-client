@@ -80,6 +80,9 @@ var handledEvents = make(map[string]HandledEvent)
 // handled events can be added to it
 var replayStored bool
 
+// whether .replay_timestamp exists but could not be read when the client started
+var replayUnread bool
+
 const timestampFormat = "2006-01-02T15:04:05.000Z"
 
 func notification(method string, params map[string]interface{}) {
@@ -371,6 +374,7 @@ func loadReplay() bool {
 
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Println(err)
+		replayUnread = true
 	}
 
 	content := strings.TrimSpace(string(data))
@@ -438,8 +442,9 @@ func loadReplay() bool {
 
 // Without this, a restart before the first event is handled skips the events sent in between.
 // When FROM is set, a restart uses it again, so there is nothing to store.
+// A file that could not be read is left until an event is handled, as a restart before then can read it.
 func storeFirstReplay() {
-	if !replayStored && os.Getenv("FROM") == "" {
+	if !replayStored && !replayUnread && os.Getenv("FROM") == "" {
 		storeReplay()
 	}
 }
