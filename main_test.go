@@ -233,6 +233,7 @@ func TestReconnectsOnceWhenTheHeartbeatStops(t *testing.T) {
 	c.start()
 	c.acceptSubscription()
 	c.acceptSubscription()
+	c.waitForOutput("No heartbeat received - closing the connection")
 
 	// Shorter than the heartbeat timeout, after which the client is right to connect again
 	select {

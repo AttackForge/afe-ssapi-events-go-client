@@ -200,6 +200,8 @@ func heartbeat(c *websocket.Conn) {
 	}
 
 	heartbeatTimer = time.AfterFunc(heartbeatTimeout, func() {
+		fmt.Println("No heartbeat received - closing the connection")
+
 		// this ends the read in listen(), which then reconnects
 		c.Close()
 	})
