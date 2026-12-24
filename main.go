@@ -110,6 +110,7 @@ var failures []Failure
 var waiting []Event
 
 // connections in a row that failed, or ended before every subscribe request had an answer
+// not those that ended because too many events waited
 var failedConnections int
 
 // the tests replace this
@@ -272,7 +273,7 @@ func (c *Connection) run() time.Time {
 	var queue []Event
 	var closeError error
 	var retryAt time.Time
-	open, handling, failed := true, false, false
+	open, handling, failed, full := true, false, false, false
 
 	wait := func(delay time.Duration) {
 		if at := time.Now().Add(delay); at.After(retryAt) {
@@ -331,6 +332,7 @@ func (c *Connection) run() time.Time {
 					// the answer comes after these events, which are not handled before it while the connection is open
 					if len(queue) == maxQueuedEvents && !c.answered {
 						fmt.Println("Too many events before the subscription was answered - reconnecting after handling them")
+						full = true
 						c.ws.Close()
 					}
 				}
@@ -347,7 +349,8 @@ func (c *Connection) run() time.Time {
 				fmt.Println("Waiting for notification() to finish before reconnecting")
 			}
 
-			if c.answered {
+			// a full queue is progress, not a failure
+			if c.answered || full {
 				wait(reconnectDelay)
 			} else {
 				failedConnections++

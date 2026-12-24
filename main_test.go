@@ -227,6 +227,17 @@ func TestReconnectsWhenTooManyEventsWaitForAnAnswer(t *testing.T) {
 	c.checkHandled(last, 1)
 }
 
+func TestDoesNotCountAConnectionWithTooManyEventsAsFailed(t *testing.T) {
+	c := newClient(t)
+	c.start()
+	c.attempt()
+	conn := c.accept()
+	c.subscription(conn)
+	c.refusals <- http.StatusServiceUnavailable
+	c.sendEvents(conn, maxQueuedEvents)
+	c.checkWait(c.attempt(), c.attempt(), time.Second)
+}
+
 // Otherwise every connection could end in the same way, as skipping these events does not move the position
 func TestDoesNotReconnectWhenManyHandledEventsArriveBeforeTheAnswer(t *testing.T) {
 	c := newClient(t)

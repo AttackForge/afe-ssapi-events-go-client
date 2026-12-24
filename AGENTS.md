@@ -76,7 +76,7 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   included, until one is handled. If that takes too long for the heartbeat, the client reconnects once the
   waiting events are handled, and the rest are replayed. When that many events that were not handled before
   arrive before every subscribe request is answered, it closes the connection at once, because it could not
-  read the answer.
+  read the answer. That does not count as a failed connection.
 - **Reconnect:** the client connects again 1 second after a connection ends. An attempt to connect can take
   30 seconds. The wait doubles, up to 1 minute, with each connection in a row that fails or ends before
   every subscribe request is answered, and with each further failure of the same event. After a `401` it is
