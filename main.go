@@ -44,7 +44,9 @@ var subscribeTimeout = 30 * time.Second
 // subscribing again on the same connection would not end a replay under way, whose events would then arrive twice
 var reconnectInterval = time.Hour
 
-// how long to wait after a 401, which the server also answers when it could not read the API key
+// how long to wait after a 401
+// the server refused the API key, but can accept it again, for example once its owner is active again
+// older servers also answer 401 when they could not read the key
 var unauthorizedDelay = 5 * time.Minute
 
 // the wait after a failure, which doubles with each further one

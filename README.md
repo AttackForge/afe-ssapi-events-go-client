@@ -143,6 +143,8 @@ events of each type later than its position, and skips those it remembers handli
   * Once a position is stored for an event type, `FROM` is ignored for it. To use `FROM` again, stop the
   client and delete the file. Keep `FROM` set until the first event arrives: with `FROM` set, the file is not
   created before then.
+  * AttackForge keeps events for three weeks. Older ones are not received, whatever the value of `FROM` or the
+  stored position.
   * Keep the file when you move or redeploy the client. In a container, store it on a volume.
   * Run each copy of the client from its own directory, so that they do not share the file.
 
@@ -155,8 +157,10 @@ events of each type later than its position, and skips those it remembers handli
   change. Check the error printed before it, and the values of `EVENTS` and `FROM`.
   * **"Trying again does not help":** the server refused the connection with status 403, or closed it because
   your API key or the AttackForge licence is no longer valid. Fix the cause, then start the client again.
-  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is wrong or
-  the server could not read it. The client tries again every 5 minutes.
+  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is missing
+  or wrong, or the account of its owner has expired or is inactive. The client tries again every 5 minutes, so
+  it recovers once the key is accepted. Older versions of AttackForge also answer 401 when they could not read
+  the key, which passes by itself.
   * **"Waiting for notification() to finish before reconnecting":** the connection ended while your code was
   still handling an event. The client reconnects when your code finishes.
 
