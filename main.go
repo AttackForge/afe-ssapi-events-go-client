@@ -568,6 +568,13 @@ func newEvent(method string, params map[string]interface{}) Event {
 
 // Returns how long to wait before the event is replayed, or 0 when it was handled
 func handleEvent(event Event) time.Duration {
+	for eventType, replay := range replays {
+		// an earlier event arrived during the last one, so the stored position can be too late for it
+		if replay.storedFrom(eventType).Before(replay.from) {
+			replaysStored = false
+		}
+	}
+
 	replay, position := moveBefore(event)
 
 	// without a valid timestamp, an equal event can be a new one, and the server does not replay it
@@ -640,11 +647,7 @@ func moveBefore(event Event) (*Replay, time.Time) {
 
 	position := replay.from
 
-	if event.timestamp.IsZero() {
-		return replay, position
-	}
-
-	if !event.timestamp.After(position) {
+	if !event.timestamp.IsZero() && !event.timestamp.After(position) {
 		from := event.timestamp.Add(-time.Millisecond)
 
 		// the replay started too late for the first event of a type, so others before it can still arrive

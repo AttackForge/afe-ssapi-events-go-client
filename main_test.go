@@ -345,6 +345,27 @@ func TestReplaysAnEarlierEventThatWaitedWhenTheClientStopped(t *testing.T) {
 	c.checkPositions(requests, created+" 2026-01-02T03:04:59.999Z", updated+" 2026-01-02T03:20:00.000Z")
 }
 
+func TestStoresThePositionBeforeAnEarlierEventThatArrivedDuringAnother(t *testing.T) {
+	c := newClient(t)
+	c.control("block", "b")
+	c.control("block", "c")
+	c.start()
+	conn, _ := c.subscribed()
+	c.sendEvent(conn, created, "a", "2026-01-02T03:30:00.000Z")
+	c.sendEvent(conn, updated, "b", "2026-01-02T03:30:00.000Z")
+	c.waitForOutput("started b\n")
+	c.sendEvent(conn, updated, "c", "2026-01-02T03:30:00.001Z")
+	c.sendEvent(conn, created, "waiting", "2026-01-02T03:05:00.000Z")
+	c.sendHeartbeat(conn)
+	c.release("block", "b")
+	c.waitForOutput("started c\n")
+	c.stop()
+	c.start()
+
+	_, requests := c.subscribed()
+	c.checkPositions(requests, created+" 2026-01-02T03:04:59.999Z", updated+" 2026-01-02T03:20:00.000Z")
+}
+
 // Scenario 4
 func TestMovesTheStartToBeforeAnEarlierFirstEvent(t *testing.T) {
 	c := newClient(t)
