@@ -26,7 +26,8 @@ shell. The tests that count or check handled events rely on `notification()` pri
 
 The heartbeat timeout is tested with a shorter `heartbeatTimeout`, which the child process sets from
 `SSAPI_EVENTS_TEST_HEARTBEAT_TIMEOUT`, and subscribing again with a shorter `resubscribeInterval` from
-`SSAPI_EVENTS_TEST_RESUBSCRIBE_INTERVAL`. The 5 second subscription timeout is not tested.
+`SSAPI_EVENTS_TEST_RESUBSCRIBE_INTERVAL`. The wait for the response to a subscribe request is tested with a
+shorter `responseTimeout` from `SSAPI_EVENTS_TEST_RESPONSE_TIMEOUT`.
 
 ## Configuration
 
@@ -50,7 +51,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   after an error.
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for
   each different replay position, with the event types that have it. It exits if a request fails or gets
-  no response within 5 seconds. If the connection drops first, it reconnects instead. The server stops
+  no response within 5 seconds. Each event starts that wait again, as the response can be behind the events
+  replayed for an earlier request. If the connection drops first, it reconnects instead. The server stops
   sending an event type when access to it is lost, and does not start again by itself, so the client
   subscribes again on the first heartbeat after an hour. A failure then is only logged.
 - **Events:** messages with a `method` and no `id` are events, and go to `notification(method, params)`.
