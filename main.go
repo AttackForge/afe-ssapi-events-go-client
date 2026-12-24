@@ -486,6 +486,7 @@ func storeReplay() {
 }
 
 // Sends one request for each replay position, with every event type that has it.
+// The server answers a request for event types that the user cannot access with an empty list, not an error.
 // A failure to subscribe again leaves the subscriptions as they were, so the client goes on without exiting.
 func subscribe(c *websocket.Conn, exitOnFailure bool) {
 	subscribedAt = time.Now()
