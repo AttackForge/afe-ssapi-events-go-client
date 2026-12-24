@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,8 +35,13 @@ type JsonRpcResponse struct {
 // how long connecting can take, the handshake included, before the client tries again
 var connectTimeout = 30 * time.Second
 
-// how long to wait for a heartbeat from the server before reconnecting
+// how long nothing can arrive from the server, which sends a heartbeat every 30 seconds, before reconnecting
 var heartbeatTimeout = 31 * time.Second
+
+// how long after the last heartbeat reply to send another one, without a heartbeat to answer
+// the server closes a connection that has not replied by the time its next heartbeat is due, but its heartbeats
+// wait behind the events that it sent before them, and the client cannot see that they do
+var replyInterval = 10 * time.Second
 
 // how long a subscribe request can go without an answer before the client reconnects
 var subscribeTimeout = 30 * time.Second
@@ -235,7 +241,7 @@ type Subscription struct {
 	timeout *time.Timer
 }
 
-// Only the goroutine of run() uses a connection, apart from closing it and reading from it
+// Only the goroutine of run() uses a connection, apart from closing it, and reading from it in listen()
 type Connection struct {
 	ws *websocket.Conn
 	// subscribe requests without an answer, by their ID
@@ -250,6 +256,8 @@ type Connection struct {
 
 	heartbeat *time.Timer
 	reconnect *time.Timer
+	// when to send a reply without a heartbeat to answer
+	reply *time.Timer
 }
 
 func newConnection(ws *websocket.Conn) *Connection {
@@ -267,6 +275,7 @@ func newConnection(ws *websocket.Conn) *Connection {
 			fmt.Println("Reconnecting to restore events that access was lost to")
 			ws.Close()
 		}),
+		reply: time.NewTimer(replyInterval),
 	}
 }
 
@@ -286,7 +295,7 @@ func (c *Connection) run() time.Time {
 	}
 
 	go func() {
-		closeError = listen(c.ws, messages)
+		closeError = c.listen(messages)
 		close(messages)
 	}()
 
@@ -376,6 +385,10 @@ func (c *Connection) run() time.Time {
 		case subscription := <-c.retries:
 			c.send(subscription)
 
+		case <-c.reply.C:
+			// the server takes a reply with any ID, and this one answers no heartbeat in particular
+			c.replyToHeartbeat(nil)
+
 		case delay := <-handled:
 			handling = false
 
@@ -405,6 +418,7 @@ func (c *Connection) close() {
 	close(c.closed)
 	c.heartbeat.Stop()
 	c.reconnect.Stop()
+	c.reply.Stop()
 
 	// no answer can arrive on this connection any more
 	for _, subscription := range c.pending {
@@ -412,9 +426,15 @@ func (c *Connection) close() {
 	}
 }
 
-func listen(ws *websocket.Conn, messages chan<- map[string]interface{}) error {
+func (c *Connection) listen(messages chan<- map[string]interface{}) error {
 	for {
-		_, data, err := ws.ReadMessage()
+		_, reader, err := c.ws.NextReader()
+
+		if err != nil {
+			return err
+		}
+
+		data, err := io.ReadAll(&messageReader{reader, c.heartbeat})
 
 		if err != nil {
 			return err
@@ -429,6 +449,33 @@ func listen(ws *websocket.Conn, messages chan<- map[string]interface{}) error {
 
 		messages <- message
 	}
+}
+
+// Reads a message, and restarts the heartbeat timeout each time a part of it arrives. A heartbeat cannot arrive during
+// a large event, or before the events that the server sent ahead of it, which can take longer on a slow link.
+type messageReader struct {
+	io.Reader
+	heartbeat *time.Timer
+}
+
+func (r *messageReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+
+	if n > 0 {
+		r.heartbeat.Reset(heartbeatTimeout)
+	}
+
+	return n, err
+}
+
+func (c *Connection) replyToHeartbeat(id interface{}) {
+	c.reply.Reset(replyInterval)
+
+	c.ws.WriteJSON(JsonRpcResponse{
+		JsonRPC: "2.0",
+		Result:  time.Now().Format(time.RFC3339),
+		ID:      id,
+	})
 }
 
 // Returns the event when the message is one, and otherwise acts on the message
@@ -447,13 +494,7 @@ func (c *Connection) receive(message map[string]interface{}) (Event, bool) {
 
 	if isMethod {
 		if method == "heartbeat" {
-			c.ws.WriteJSON(JsonRpcResponse{
-				JsonRPC: "2.0",
-				Result:  time.Now().Format(time.RFC3339),
-				ID:      id,
-			})
-
-			c.heartbeat.Reset(heartbeatTimeout)
+			c.replyToHeartbeat(id)
 		}
 
 		return Event{}, false
