@@ -58,6 +58,9 @@ const replayOverlap = 10 * time.Minute
 // the most events to remember of each type, apart from those that a replay would include
 const maxHandledEvents = 1000
 
+// the most events to hold in memory that wait to be handled
+const maxQueuedEvents = 1000
+
 const timestampFormat = "2006-01-02T15:04:05.000Z"
 
 type Event struct {
@@ -299,11 +302,25 @@ func (c *Connection) run() time.Time {
 			}()
 		}
 
+		receiving := messages
+
+		// the server then has to wait, and so do heartbeats: if one is late, the client reconnects once these events
+		// are handled, and the rest are replayed
+		if len(queue) >= maxQueuedEvents && c.answered {
+			receiving = nil
+		}
+
 		select {
-		case message, ok := <-messages:
+		case message, ok := <-receiving:
 			if ok {
 				if event, isEvent := c.receive(message); isEvent {
 					queue = append(queue, event)
+
+					// the answer comes after these events, which are not handled before it while the connection is open
+					if len(queue) == maxQueuedEvents && !c.answered {
+						fmt.Println("Too many events before the subscription was answered - reconnecting after handling them")
+						c.ws.Close()
+					}
 				}
 
 				continue

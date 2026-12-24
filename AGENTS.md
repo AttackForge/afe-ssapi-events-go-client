@@ -52,8 +52,8 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   a loop. Each call returns when its connection has ended and its events are handled, with the time to
   connect again. The goroutine of `Connection.run()` owns the connection. `listen()` reads from it on
   another goroutine, and each event is handled on one of its own, so slow integration code does not hold
-  up heartbeats. Timers only close the connection, which ends the read and then `run()`. The client exits
-  with code 1 after an error, and with 0 when it is interrupted.
+  up heartbeats unless the queue is full. Timers only close the connection, which ends the read and then
+  `run()`. The client exits with code 1 after an error, and with 0 when it is interrupted.
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
   different replay position, with the event types that have it. A request refused with `-32603`, `-32000`
   or `-32001` is sent again on the same connection, after 1 second and then twice as long after each
@@ -71,6 +71,10 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   none of the events queued after that one, and reconnects, so that they are all replayed.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client closes the connection.
+- **Queue:** at most 1000 events wait in memory to be handled. The client then stops reading, heartbeats
+  included, until one is handled. If that takes too long for the heartbeat, the client reconnects once the
+  waiting events are handled, and the rest are replayed. When that many events arrive before every subscribe
+  request is answered, it closes the connection at once, because it could not read the answer.
 - **Reconnect:** the client connects again 1 second after a connection ends. An attempt to connect can take
   30 seconds. The wait doubles, up to 1 minute, with each connection in a row that fails or ends before
   every subscribe request is answered, and with each further failure of the same event. After a `401` it is
