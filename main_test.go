@@ -256,6 +256,36 @@ func TestReplacesTheStoredTimestampInOneStep(t *testing.T) {
 	}
 }
 
+func TestKeepsTheStoredTimestampWhenTheNewOneCannotBeWritten(t *testing.T) {
+	// Every write to this device fails, as on a full disk
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("/dev/full is not available")
+	}
+
+	c := newClient(t)
+	before := "2026-01-02T03:04:05.678Z"
+	path := filepath.Join(c.directory, ".replay_timestamp")
+
+	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("/dev/full", path+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	c.start()
+	conn, _ := c.acceptSubscription()
+	c.send(conn, message{"method": "vulnerability-created", "params": message{
+		"timestamp": "2026-01-03T03:04:05.678Z",
+	}})
+	c.waitForOutput("no space left on device")
+	conn.Close()
+
+	_, subscription := c.acceptSubscription()
+	c.checkFrom(subscription, before)
+}
+
 func TestReplaysFromTheFirstSubscriptionWhenNoEventWasHandled(t *testing.T) {
 	c := newClient(t)
 	delete(c.env, "FROM")
