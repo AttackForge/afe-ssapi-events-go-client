@@ -55,6 +55,7 @@ func notification(method string, params map[string]interface{}) {
 	/* ENTER YOUR INTEGRATION CODE HERE */
 	/* method contains the event type e.g. vulnerability-created */
 	/* params contains the event body e.g. JSON object with timestamp & vulnerability details */
+	/* set a timeout on network calls: no more events arrive, and the client cannot reconnect, until this returns */
 }
 
 func connect() {
