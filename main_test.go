@@ -292,7 +292,7 @@ func TestHandlesEventsPublishedLateAndSkipsThoseHandledBefore(t *testing.T) {
 	conn, positions := c.acceptPositions()
 	c.checkPositions(positions, "2026-01-02T02:54:05.678Z", from)
 	sendAll()
-	c.sendHeartbeat(conn)
+	c.waitForHandled(conn)
 	before := c.output.String()
 	c.stop()
 	c.output.reset()
@@ -365,7 +365,7 @@ func TestHandlesEveryEventWithoutAValidTimestamp(t *testing.T) {
 		c.send(conn, message{"method": created, "params": message{"timestamp": timestamp}})
 	}
 
-	c.sendHeartbeat(conn)
+	c.waitForHandled(conn)
 	conn.Close()
 
 	if count := strings.Count(c.output.String(), "method: "+created); count != 4 {
@@ -771,6 +771,16 @@ func (c *client) sendHeartbeat(conn connection) {
 	if reply := c.receive(conn); reply["id"] != "heartbeat" {
 		c.t.Fatalf("not a reply to the heartbeat: %v", reply)
 	}
+}
+
+// Waits until the client has handled every event sent before this, and all that it printed for them has been
+// read. The reply to a heartbeat does not show that the output has been read.
+func (c *client) waitForHandled(conn connection) {
+	c.t.Helper()
+
+	// Without a timestamp, it does not change what the client stores
+	c.send(conn, message{"method": "end-of-events", "params": message{}})
+	c.waitForOutput("method: end-of-events\n")
 }
 
 func (c *client) store(content string) {
