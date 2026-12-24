@@ -64,6 +64,9 @@ var replayPositions map[string]time.Time
 // timestamp can be published after it
 const replayOverlap = 10 * time.Minute
 
+// the least that a later event moves a position by, because the whole of .replay_timestamp is then written
+const replayStep = time.Minute
+
 type HandledEvent struct {
 	eventType string
 	timestamp time.Time
@@ -73,7 +76,8 @@ type HandledEvent struct {
 // a replay includes them again, and the client then skips them
 var handledEvents = make(map[string]HandledEvent)
 
-// whether .replay_timestamp holds the replay position of every event type
+// whether .replay_timestamp holds a line with the replay position of every event type, so that lines with
+// handled events can be added to it
 var replayStored bool
 
 const timestampFormat = "2006-01-02T15:04:05.000Z"
@@ -292,13 +296,16 @@ func handleEvent(method string, params map[string]interface{}) {
 	handledEvents[hash] = HandledEvent{method, timestamp}
 	position := timestamp.Add(-replayOverlap)
 
-	if position.After(replayPositions[method]) {
-		replayPositions[method] = position
+	if position.Sub(replayPositions[method]) < replayStep {
+		storeHandledEvent(hash)
+		return
+	}
 
-		for handledHash, event := range handledEvents {
-			if event.eventType == method && !event.timestamp.After(position) {
-				delete(handledEvents, handledHash)
-			}
+	replayPositions[method] = position
+
+	for handledHash, event := range handledEvents {
+		if event.eventType == method && !event.timestamp.After(position) {
+			delete(handledEvents, handledHash)
 		}
 	}
 
@@ -401,7 +408,7 @@ func loadReplay() bool {
 	}
 
 	start := time.Now().UTC()
-	replayStored = true
+	replayStored = !shared_ok && strings.HasSuffix(string(data), "\n")
 
 	for _, eventType := range eventTypes() {
 		if _, ok := positions[eventType]; ok {
@@ -437,6 +444,30 @@ func storeFirstReplay() {
 	}
 }
 
+func handledEventLine(hash string, event HandledEvent) string {
+	return event.timestamp.Format(timestampFormat) + " " + hash + " " + event.eventType + "\n"
+}
+
+// Adds a line to the file, because writing all of it for every event is slow when there are many
+func storeHandledEvent(hash string) {
+	if !replayStored {
+		storeReplay()
+		return
+	}
+
+	f, err := os.OpenFile(".replay_timestamp", os.O_WRONLY|os.O_APPEND, 0)
+
+	if err == nil {
+		_, err = f.WriteString(handledEventLine(hash, handledEvents[hash]))
+		f.Close()
+	}
+
+	if err != nil {
+		// the file was removed, or has part of the line
+		storeReplay()
+	}
+}
+
 // The file has a line with the replay position and name of each event type, and then one with the timestamp,
 // hash and event type of each handled event. The positions go first, as a write that is cut short loses the end.
 // The new content is written over the last one, without emptying the file first,
@@ -453,7 +484,7 @@ func storeReplay() {
 	sort.Strings(lines)
 
 	for hash, event := range handledEvents {
-		lines = append(lines, event.timestamp.Format(timestampFormat)+" "+hash+" "+event.eventType+"\n")
+		lines = append(lines, handledEventLine(hash, event))
 	}
 
 	content := strings.Join(lines, "")

@@ -64,11 +64,11 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   subscribe. With one for all, the other types would move it on while the server is not sending a type, and
   what was missed of that type would be lost. The server replays only events later than `from`, and can
   publish an event after another with a later timestamp, so the position is ten minutes before the
-  `params.timestamp` of the latest event. An event that is not later than the position first moves it to
-  1 ms before that event, where it stays until a later event moves it on, as others can be as late. A replay
-  before then repeats the events in between that were already forgotten: that is deliberate, as the
-  alternative is to lose events. Events keep their order within a type, but not between types with different
-  positions.
+  `params.timestamp` of the latest event, or up to a minute earlier, as it moves on by at least a minute. An
+  event that is not later than the position first moves it to 1 ms before that event, where it stays until a
+  later event moves it on, as others can be as late. A replay before then repeats the events in between that
+  were already forgotten: that is deliberate, as the alternative is to lose events. Events keep their order
+  within a type, but not between types with different positions.
 - **Handled events:** a replay includes events handled before. The client remembers those later than the
   position of their type, and skips them. It recognises them by a hash of the method and the whole of
   `params`. After a change of the user's access to fields, a replayed event does not match and is handled
@@ -76,11 +76,13 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   a record in the same millisecond. An event is remembered after `notification()` returns, so it is replayed
   if the client stops while handling it. `notification()` can therefore receive the same event more than
   once. An event without a valid timestamp is always handled, and never replayed because of it.
-- **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position
-  and name of each event type, then one with the timestamp, hash and event type of each remembered event. It
-  is read only when the client starts. A file with only a timestamp, as earlier versions wrote, is valid
-  and applies to every event type. An event type without a valid stored position starts from `FROM`, or else from the time the client started, which is stored once the first
-  subscription succeeds. New content is written over the last without emptying the file first, so that a
+- **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position and
+  name of each event type, then one with the timestamp, hash and event type of each remembered event. It is
+  read only when the client starts. A file with only a timestamp, as earlier versions wrote, is valid and
+  applies to every event type. An event type without a valid stored position starts from `FROM`, or else
+  from the time the client started, which is stored once the first subscription succeeds. An event that does
+  not move a position adds its line to the end, as writing the whole file for each of many events would hold
+  up heartbeats. Otherwise new content is written over the last without emptying the file first, so that a
   failed write does not lose the last positions. The file is not replaced by a rename, as it can be a
   symbolic link or mounted on its own into a container.
 
