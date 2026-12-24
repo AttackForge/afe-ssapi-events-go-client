@@ -95,6 +95,11 @@ If your client is successfully subscribed to the events, you should see similar 
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
 
+The client stores its position in a file named .replay_timestamp, in the directory you run it from,
+and continues from there when it is restarted. To receive events from an earlier time instead,
+stop the client, delete that file, and set FROM when you start it,
+for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored while the file exists.
+
 You can now work on your integration code to start actioning these events.
 Open main.go with a text editor - the file is located in your client directory.
 Your code will replace the following section within this file:
