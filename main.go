@@ -202,9 +202,12 @@ func listen(c *websocket.Conn) {
 			error, error_ok := payload["error"]
 
 			if method_ok && !id_ok {
-				resume := pauseResponseTimeouts()
-				handleEvent(method.(string), payload["params"].(map[string]interface{}))
-				resume()
+				waiting := stopResponseTimeouts()
+				handleEvent(method.(string), payload["params"].(map[string]interface{}), len(waiting) > 0)
+
+				for _, timer := range waiting {
+					timer.Reset(responseTimeout)
+				}
 			} else if method_ok && id_ok {
 				if method == "heartbeat" {
 					c.WriteJSON(JsonRpcResponse{
@@ -250,25 +253,21 @@ func listen(c *websocket.Conn) {
 }
 
 // The response to a request can be waiting behind the events replayed for an earlier one, so handling an event
-// must not use up the time allowed for it. Returns a function that starts the wait for each response again.
-func pauseResponseTimeouts() func() {
-	var paused []*time.Timer
+// must not use up the time allowed for it. Returns the timers of the responses that the client still waits for.
+func stopResponseTimeouts() []*time.Timer {
+	var waiting []*time.Timer
 
 	for _, pendingRequest := range pendingRequests {
 		// false when it already timed out
 		if pendingRequest.timeout.Stop() {
-			paused = append(paused, pendingRequest.timeout)
+			waiting = append(waiting, pendingRequest.timeout)
 		}
 	}
 
-	return func() {
-		for _, timer := range paused {
-			timer.Reset(responseTimeout)
-		}
-	}
+	return waiting
 }
 
-func handleEvent(method string, params map[string]interface{}) {
+func handleEvent(method string, params map[string]interface{}, subscribing bool) {
 	value, _ := params["timestamp"].(string)
 	timestamp, ok := parseTimestamp(value)
 
@@ -299,7 +298,9 @@ func handleEvent(method string, params map[string]interface{}) {
 	handledEvents[hash] = HandledEvent{method, timestamp}
 	position := timestamp.Add(-replayOverlap)
 
-	if position.Sub(replayPositions[method]) < replayStep {
+	// the server can send an event just before it reads a request to subscribe again, and then the replay
+	// the events handled before are remembered until the response, because that replay includes them
+	if subscribing || position.Sub(replayPositions[method]) < replayStep {
 		storeHandledEvent(hash)
 		return
 	}

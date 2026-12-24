@@ -70,12 +70,14 @@ IDs). It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   were already forgotten: that is deliberate, as the alternative is to lose events. Events keep their order
   within a type, but not between types with different positions.
 - **Handled events:** a replay includes events handled before. The client remembers those later than the
-  position of their type, and skips them. It recognises them by a hash of the method and the whole of
-  `params`. After a change of the user's access to fields, a replayed event does not match and is handled
-  again. That is deliberate: matching on the timestamp and record ID instead could drop one of two changes to
-  a record in the same millisecond. An event is remembered after `notification()` returns, so it is replayed
-  if the client stops while handling it. `notification()` can therefore receive the same event more than
-  once. An event without a valid timestamp is always handled, and never replayed because of it.
+  position of their type, and skips them. While it waits for the response to a subscribe request, positions
+  do not move on, so that it still remembers the events that the replay is about to include. It recognises
+  them by a hash of the method and the whole of `params`. After a change of the user's access to fields, a
+  replayed event does not match and is handled again. That is deliberate: matching on the timestamp and
+  record ID instead could drop one of two changes to a record in the same millisecond. An event is
+  remembered after `notification()` returns, so it is replayed if the client stops while handling it.
+  `notification()` can therefore receive the same event more than once. An event without a valid timestamp
+  is always handled, and never replayed because of it.
 - **Stored positions:** `.replay_timestamp` in the working directory has a line with the replay position and
   name of each event type, then one with the timestamp, hash and event type of each remembered event. It is
   read only when the client starts. A file with only a timestamp, as earlier versions wrote, is valid and
