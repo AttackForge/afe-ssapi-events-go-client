@@ -103,3 +103,4 @@ Your code will replace the following section within this file:
 	/* method contains the event type e.g. vulnerability-created */
 	/* params contains the event body e.g. JSON object with timestamp & vulnerability details */
 	/* set a timeout on network calls: no more events arrive, and the client cannot reconnect, until this returns */
+	/* handle errors here: an event that crashes the client is sent again each time the client starts */
