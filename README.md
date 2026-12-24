@@ -1,5 +1,5 @@
 # AttackForge Enterprise Self-Service Events API
-## Go Client v1.0.0
+## Go Client v2.0.0
 
   * [Git](https://github.com/AttackForge/afe-ssapi-events-go-client.git)
   * [Support](https://support.attackforge.com/app/automations-and-integrations/self-service-events-api)
