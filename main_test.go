@@ -178,6 +178,30 @@ func TestReconnectsAndReplaysFromTheLastEvent(t *testing.T) {
 	c.checkFrom(subscription, timestamp)
 }
 
+// Relies on notification() printing the event, which it cannot finish while the output is paused
+func TestStoresTheTimestampOnlyAfterTheEventIsHandled(t *testing.T) {
+	c := newClient(t)
+	resume := make(chan struct{})
+	defer close(resume)
+	c.output.pauseAfter = "method: vulnerability-created\n"
+	c.output.resume = resume
+	c.start()
+	conn, _ := c.acceptSubscription()
+
+	c.send(conn, message{"method": "vulnerability-created", "params": message{
+		"timestamp": "2026-01-02T03:04:05.678Z",
+		// More than fits in the pipe that the client prints to
+		"description": strings.Repeat("x", 1<<20),
+	}})
+	c.waitForOutput(c.output.pauseAfter)
+
+	stored, err := os.ReadFile(filepath.Join(c.directory, ".replay_timestamp"))
+
+	if !os.IsNotExist(err) {
+		t.Errorf("stored %q while the event was being handled (error: %v)", stored, err)
+	}
+}
+
 type message map[string]interface{}
 
 // A connection the client made to the mock server
@@ -190,13 +214,22 @@ type connection struct {
 type output struct {
 	mutex  sync.Mutex
 	buffer bytes.Buffer
+	// Once pauseAfter has been printed, nothing more is read until resume is closed
+	pauseAfter string
+	resume     chan struct{}
 }
 
 func (o *output) Write(p []byte) (int, error) {
 	o.mutex.Lock()
-	defer o.mutex.Unlock()
+	n, err := o.buffer.Write(p)
+	pause := o.pauseAfter != "" && strings.Contains(o.buffer.String(), o.pauseAfter)
+	o.mutex.Unlock()
 
-	return o.buffer.Write(p)
+	if pause {
+		<-o.resume
+	}
+
+	return n, err
 }
 
 func (o *output) String() string {

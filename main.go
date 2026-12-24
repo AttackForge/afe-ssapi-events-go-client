@@ -147,23 +147,16 @@ func listen(c *websocket.Conn) {
 			error, error_ok := payload["error"]
 
 			if method_ok && !id_ok {
-				params, params_ok := payload["params"]
+				params := payload["params"].(map[string]interface{})
 
-				if params_ok {
-					params, params_ok := params.(map[string]interface{})
+				notification(method.(string), params)
 
-					if params_ok {
-						timestamp, timestamp_ok := params["timestamp"]
+				// store this last, so that the event is replayed if the client stops while handling it
+				timestamp, timestamp_ok := params["timestamp"]
 
-						if timestamp_ok {
-							storeReplayTimestamp(timestamp.(string))
-						}
-
-					}
+				if timestamp_ok {
+					storeReplayTimestamp(timestamp.(string))
 				}
-
-				notification(method.(string), params.(map[string]interface{}))
-
 			} else if method_ok && id_ok {
 				if method == "heartbeat" {
 					c.WriteJSON(JsonRpcResponse{
