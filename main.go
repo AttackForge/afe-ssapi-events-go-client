@@ -191,6 +191,12 @@ func listen(c *websocket.Conn) {
 	}
 
 	c.Close()
+
+	// no response can arrive on this connection any more, and the client subscribes again on the next one
+	for _, pendingRequest := range pendingRequests {
+		pendingRequest.timeout.Stop()
+	}
+
 	action <- RECONNECT
 }
 
@@ -304,7 +310,7 @@ func subscribe(c *websocket.Conn) {
 			action <- EXIT
 		},
 		timeout: time.AfterFunc(5*time.Second, func() {
-			delete(pendingRequests, request.ID)
+			// this runs on its own goroutine, so it must not change pendingRequests
 			fmt.Printf("Subscription request %s timed out - exiting\n", request.ID)
 
 			action <- EXIT
