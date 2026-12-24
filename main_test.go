@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -207,70 +206,14 @@ func TestKeepsRunningWhenTheConnectionDropsWhileSubscribing(t *testing.T) {
 	}
 }
 
-// Writing to the stored file itself would lose the timestamp if the client stopped part-way
-func TestReplacesTheStoredTimestampInOneStep(t *testing.T) {
-	c := newClient(t)
-	before := "2026-01-02T03:04:05.678Z"
-	after := "2026-01-03T03:04:05.678Z"
-	path := filepath.Join(c.directory, ".replay_timestamp")
-
-	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Stays open on the original file, which must be left as it was
-	original, err := os.Open(path)
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	defer original.Close()
-
-	c.start()
-	conn, _ := c.acceptSubscription()
-	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": after}})
-	conn.Close()
-
-	_, subscription := c.acceptSubscription()
-	c.checkFrom(subscription, after)
-
-	content, err := io.ReadAll(original)
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if string(content) != before {
-		t.Errorf("the original file was changed to %q", content)
-	}
-
-	entries, err := os.ReadDir(c.directory)
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(entries) != 1 {
-		t.Errorf("the client left other files behind: %v", entries)
-	}
-}
-
 func TestKeepsTheStoredTimestampWhenTheNewOneCannotBeWritten(t *testing.T) {
-	// Every write to this device fails, as on a full disk
-	if _, err := os.Stat("/dev/full"); err != nil {
-		t.Skip("/dev/full is not available")
-	}
-
 	c := newClient(t)
+	c.diskFull = true
 	before := "2026-01-02T03:04:05.678Z"
-	path := filepath.Join(c.directory, ".replay_timestamp")
 
-	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
-		t.Fatal(err)
-	}
+	err := os.WriteFile(filepath.Join(c.directory, ".replay_timestamp"), []byte(before), 0600)
 
-	if err := os.Symlink("/dev/full", path+".tmp"); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -279,11 +222,44 @@ func TestKeepsTheStoredTimestampWhenTheNewOneCannotBeWritten(t *testing.T) {
 	c.send(conn, message{"method": "vulnerability-created", "params": message{
 		"timestamp": "2026-01-03T03:04:05.678Z",
 	}})
-	c.waitForOutput("no space left on device")
+	c.waitForOutput("write .replay_timestamp: ")
 	conn.Close()
 
 	_, subscription := c.acceptSubscription()
 	c.checkFrom(subscription, before)
+}
+
+// The file can be a link to a volume, or mounted on its own, so it must not be replaced by another
+func TestStoresTheTimestampThroughASymbolicLink(t *testing.T) {
+	c := newClient(t)
+	target := filepath.Join(t.TempDir(), "position")
+	timestamp := "2026-01-03T03:04:05.678Z"
+
+	if err := os.WriteFile(target, []byte("2026-01-02T03:04:05.678Z"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(target, filepath.Join(c.directory, ".replay_timestamp")); err != nil {
+		t.Fatal(err)
+	}
+
+	c.start()
+	conn, _ := c.acceptSubscription()
+	c.send(conn, message{"method": "vulnerability-created", "params": message{"timestamp": timestamp}})
+	conn.Close()
+
+	_, subscription := c.acceptSubscription()
+	c.checkFrom(subscription, timestamp)
+
+	stored, err := os.ReadFile(target)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(stored) != timestamp {
+		t.Errorf("stored %q in the target of the link, want %q", stored, timestamp)
+	}
 }
 
 func TestReplaysFromTheFirstSubscriptionWhenNoEventWasHandled(t *testing.T) {
@@ -382,9 +358,11 @@ type client struct {
 	directory   string
 	env         map[string]string
 	connections chan connection
-	output      output
-	exited      chan struct{}
-	exitError   error
+	// Lets the client open files but not write to them
+	diskFull  bool
+	output    output
+	exited    chan struct{}
+	exitError error
 }
 
 // Starts the mock server, and prepares a client that connects to it
@@ -445,6 +423,12 @@ func (c *client) start() {
 	}
 
 	cmd := exec.Command(executable)
+
+	if c.diskFull {
+		// A file size limit of 0 fails every write to a file, but not to the pipe of the output
+		cmd = exec.Command("/bin/sh", "-c", `ulimit -f 0; exec "$0"`, executable)
+	}
+
 	cmd.Dir = c.directory
 	cmd.Stdout = &c.output
 	cmd.Stderr = &c.output

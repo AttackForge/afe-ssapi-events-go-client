@@ -96,11 +96,7 @@ Your client is now working and you will see new events output to the terminal as
 pushed from AttackForge.
 
 The client stores its position in a file named .replay_timestamp, in the directory you run it from,
-and continues from there when it is restarted. The client replaces this file each time it stores its position,
-so it must be able to create files in that directory. To keep the position outside a container,
-mount the directory and not the file: a file that is mounted on its own, or is a symbolic link, is not updated.
-
-To receive events from an earlier time instead,
+and continues from there when it is restarted. To receive events from an earlier time instead,
 stop the client, delete that file, and set FROM when you start it,
 for example FROM="2026-01-01T00:00:00.000Z". FROM is ignored while the file exists.
 Keep FROM set until the first event arrives: with FROM set, the file is not created before then.
