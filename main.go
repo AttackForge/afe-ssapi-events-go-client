@@ -240,6 +240,8 @@ type Connection struct {
 	pending map[string]*Subscription
 	// set once every subscribe request was answered, even when some were refused
 	answered bool
+	// set once the server refused a request that is wrong, which ends the client after the events received
+	wrong bool
 	// refused subscriptions that are due to be sent again
 	retries chan *Subscription
 	closed  chan struct{}
@@ -377,6 +379,10 @@ func (c *Connection) run() time.Time {
 		os.Exit(1)
 	}
 
+	if c.wrong {
+		os.Exit(1)
+	}
+
 	return retryAt
 }
 
@@ -450,7 +456,12 @@ func (c *Connection) receive(message map[string]interface{}) (Event, bool) {
 		fmt.Println("Subscribed to the following events:", result)
 	} else if failure, ok := message["error"]; ok {
 		fmt.Printf("Subscription request %s failed: %v\n", requestID, failure)
-		c.retry(subscription, failure)
+
+		if !c.retry(subscription, failure) {
+			c.wrong = true
+			c.ws.Close()
+			return Event{}, false
+		}
 	} else {
 		return Event{}, false
 	}
@@ -468,7 +479,8 @@ func (c *Connection) receive(message map[string]interface{}) (Event, bool) {
 	return Event{}, false
 }
 
-func (c *Connection) retry(subscription *Subscription, failure interface{}) {
+// Returns whether sending the request again can help
+func (c *Connection) retry(subscription *Subscription, failure interface{}) bool {
 	details, _ := failure.(map[string]interface{})
 
 	switch details["code"] {
@@ -476,7 +488,7 @@ func (c *Connection) retry(subscription *Subscription, failure interface{}) {
 	case -32603.0, -32000.0, -32001.0:
 	default:
 		fmt.Println("The request is wrong - exiting")
-		os.Exit(1)
+		return false
 	}
 
 	delay := retryDelay(subscription.attempt)
@@ -488,6 +500,8 @@ func (c *Connection) retry(subscription *Subscription, failure interface{}) {
 		case <-c.closed:
 		}
 	})
+
+	return true
 }
 
 // Sends one request for each replay position, with every event type that has it

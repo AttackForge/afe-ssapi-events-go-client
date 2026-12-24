@@ -607,6 +607,27 @@ func TestExitsWhenTheRequestIsWrong(t *testing.T) {
 	c.waitForOutput("The request is wrong - exiting")
 }
 
+func TestExitsAfterTheEventsWhenARequestSentAgainIsWrong(t *testing.T) {
+	c := newClient(t)
+	c.store("2026-01-02T03:00:00.000Z " + created + "\n2026-01-03T03:00:00.000Z " + updated + "\n")
+	c.control("block", "a")
+	c.start()
+	conn := c.accept()
+	first, second := c.subscription(conn), c.subscription(conn)
+	c.confirm(conn, first)
+	c.refuse(conn, second, -32000)
+	c.sendEvent(conn, created, "a", "2026-01-02T04:00:00.000Z")
+	c.send(conn, message{"method": created, "params": message{"id": "b"}})
+	c.waitForOutput("started a\n")
+	c.refuse(conn, c.subscription(conn), -32602)
+	c.waitForOutput("The request is wrong - exiting")
+	c.release("block", "a")
+
+	c.waitForExit(1)
+	c.checkHandled("a", 1)
+	c.checkHandled("b", 1)
+}
+
 // Scenario 13
 func TestConnectsAgainWhenTheHandshakeIsNotCompleted(t *testing.T) {
 	c := newClient(t)
