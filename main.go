@@ -660,21 +660,7 @@ func moveBefore(event Event) (*Replay, time.Time) {
 	position := replay.from
 
 	if !event.timestamp.IsZero() && !event.timestamp.After(position) {
-		from := event.timestamp.Add(-time.Millisecond)
-
-		// the replay started too late for the first event of a type, so others before it can still arrive
-		// those from before FROM are not wanted
-		if len(replay.handled) == 0 {
-			start := event.timestamp.Add(-replayOverlap)
-
-			if limit, ok := parseTimestamp(os.Getenv("FROM")); ok && limit.After(start) {
-				start = limit
-			}
-
-			from = earlier(from, start)
-		}
-
-		replay.from = from
+		replay.from = replay.startBefore(event)
 		replaysStored = false
 	}
 
@@ -684,6 +670,25 @@ func moveBefore(event Event) (*Replay, time.Time) {
 	}
 
 	return replay, position
+}
+
+// Returns the position from which the server replays an event that is not later than the present one
+func (r *Replay) startBefore(event Event) time.Time {
+	from := event.timestamp.Add(-time.Millisecond)
+
+	if len(r.handled) > 0 {
+		return from
+	}
+
+	// the replay started too late for the first event of a type, so others before it can still arrive
+	// those from before FROM are not wanted
+	start := event.timestamp.Add(-replayOverlap)
+
+	if limit, ok := parseTimestamp(os.Getenv("FROM")); ok && limit.After(start) {
+		start = limit
+	}
+
+	return earlier(from, start)
 }
 
 func (r *Replay) remembers(hash string) bool {
@@ -915,7 +920,7 @@ func (r *Replay) storedFrom(eventType string) time.Time {
 
 	for _, event := range waiting {
 		if event.method == eventType && !event.timestamp.IsZero() && !event.timestamp.After(from) && !r.remembers(event.hash) {
-			from = event.timestamp.Add(-time.Millisecond)
+			from = r.startBefore(event)
 		}
 	}
 
